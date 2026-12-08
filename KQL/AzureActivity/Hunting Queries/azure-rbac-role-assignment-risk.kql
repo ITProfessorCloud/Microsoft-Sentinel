@@ -1,0 +1,156 @@
+// =====================================================================
+// Azure RBAC Role Assignment - Composite Risk
+// =====================================================================
+// Description : Scores every completed Azure RBAC role assignment on five axes: which role, at which scope, landing
+//               on whom, issued by whom, and from where. Weighted signals replace the original volume threshold so a
+//               single high value grant alerts on its own, while pipeline and onboarding noise stays below the gate.
+//               Custom roles are scored rather than discarded, and the caller network baseline excludes the
+//               detection window so events cannot baseline themselves.
+// Type        : Detection
+//
+// Tables      : AzureActivity, IdentityInfo
+// Connectors  : Azure Activity (export via Azure Policy assigned diagnostic settings recommended); UEBA (Behavior
+//               Analytics) populates IdentityInfo
+// License     : Microsoft Sentinel. AzureActivity ingestion is free. UEBA must be enabled for IdentityInfo; without
+//               it the guest and fresh grantee signals degrade to silence while every other signal keeps working
+//
+// Tuning      : - Query period must be P14D - the 14d caller network baseline only resolves if the rule looks back
+//                 that far.
+//               - TrustedCallers: run the query for 14 days without the score gate and summarise by Caller, then add
+//                 the PIM provisioning identity and the pipeline identities you can vouch for. Observe them, do not
+//                 guess them.
+//               - FireThreshold defaults to 5. Lower it to 4 in tenants where resource group level control plane
+//                 grants are rare, to surface Owner or User Access Administrator at resource group scope.
+//               - Extend the RoleTiers datatable with the role ids that are crown jewels in your estate. Unlisted
+//                 roles only score at subscription scope or higher.
+//               - Reduce W_GuestGrantee in B2B heavy tenants rather than disabling the rule. FreshAccountDays
+//                 defaults to 7d.
+//
+// Known FPs   : - PIM activations - materialise as assignment writes by the PIM provisioning identity; exclude it
+//                 via TrustedCallers after observing it, and rely on the PIM approval trail for that path.
+//               - Infrastructure pipelines - typically grant at resource group scope, which carries no scope weight,
+//                 from rotating agent IPs, which the network signal ignores for non human callers; Contributor at
+//                 subscription scope scores 4 and stays silent.
+//               - Onboarding waves - a fresh grantee alone scores 2 and needs a privileged role or a broad scope on
+//                 top before alerting.
+//
+// Author      : Bartosz Wysocki | https://www.itprofessor.cloud
+// Version     : 1.0 | 2026-07-10
+// =====================================================================
+let DetectionWindow = 1d;          // rule runs daily; only events inside the last run interval are scored
+let BaselineWindow = 14d;          // depth of caller network history; must equal the rule query period
+let FreshAccountDays = 7d;         // grantee accounts younger than this count as fresh
+let IdentityLookback = 14d;        // how far back IdentityInfo snapshots are read
+let FireThreshold = 5;             // minimum RiskScore for a row to alert
+let TrustedCallers = dynamic([]);  // UPNs or app ids of vetted assigners; add the PIM provisioning identity here if PIM manages Azure roles
+// Scoring weights - serious signals clear the threshold alone or in pairs, soft signals only stack
+let W_RootScope = 5;               // assignment at tenant root or management group scope
+let W_SubScope = 2;                // assignment at subscription root scope
+let W_ControlPlaneRole = 4;        // role able to mint further role assignments
+let W_HighImpactRole = 2;          // role with broad write or sensitive data plane reach
+let W_UnlistedRole = 1;            // role outside the tier lists, counted at broad scope only
+let W_SelfGrant = 3;               // caller granted the role to their own object id
+let W_GuestGrantee = 3;            // role landed on a B2B guest account
+let W_FreshGrantee = 2;            // role landed on an account created within FreshAccountDays
+let W_NewCallerIp = 1;             // human caller operating ARM from a network with no prior history
+// Role tier lists - extend with the role ids that matter in your estate
+let RoleTiers = datatable(RoleId: string, RoleName: string, RoleTier: string) [
+    "8e3af657-a8ff-443c-a75c-2fe8c4bcb635", "Owner", "ControlPlane",
+    "18d7d88d-d35e-4fb5-a5c3-7773c20a72d9", "User Access Administrator", "ControlPlane",
+    "f58310d9-a9f6-439a-9e8d-f62e7b41a168", "Role Based Access Control Administrator", "ControlPlane",
+    "b24988ac-6180-42a0-ab88-20f7382dd24c", "Contributor", "HighImpact",
+    "00482a5a-887f-4fb3-b363-3b7fe8e74483", "Key Vault Administrator", "HighImpact",
+    "fb1c8493-542b-48eb-b624-b4c8fea62acd", "Security Admin", "HighImpact",
+    "b7e6dc6d-f1e8-4753-8033-0f276bb0955b", "Storage Blob Data Owner", "HighImpact"
+];
+// Helper - reduce an IPv4 address to its /24 prefix so ISP churn inside one network does not read as novelty
+let IpPrefix = (ip: string) {
+    iff(ip contains ".", strcat_array(array_slice(split(ip, "."), 0, 2), "."), ip)
+};
+// Lookup - every network each caller used in the 13 days before the detection window, so events cannot baseline themselves
+let CallerNetworkHistory = AzureActivity
+    | where TimeGenerated between (ago(BaselineWindow) .. ago(DetectionWindow))
+    | where isnotempty(Caller) and isnotempty(CallerIpAddress)
+    | project Caller, CallerIpAddress
+    | extend KnownPrefix = IpPrefix(CallerIpAddress)
+    | summarize KnownPrefixes = make_set(KnownPrefix, 500) by Caller;
+// Lookup - latest identity snapshot per object id, used to enrich the grantee
+let IdentitySnapshot = IdentityInfo
+    | where TimeGenerated > ago(IdentityLookback)
+    | extend AccountObjectId = tolower(AccountObjectId)
+    | summarize arg_max(TimeGenerated, AccountUPN, AccountDisplayName, UserType, AccountCreationTime) by AccountObjectId
+    | project AccountObjectId, AccountUPN, AccountDisplayName, UserType, AccountCreationTime;
+// Main pipeline - one row per completed role assignment, scored on positive evidence only
+AzureActivity
+| where TimeGenerated > ago(DetectionWindow)
+| where OperationNameValue =~ "microsoft.authorization/roleassignments/write"
+| where Caller !in~ (TrustedCallers)
+| extend AssignmentPath = tolower(iff(isnotempty(_ResourceId), _ResourceId, tostring(parse_json(Properties).entity)))
+| summarize
+    StartTime = min(TimeGenerated),
+    EndTime = max(TimeGenerated),
+    Statuses = make_set(ActivityStatusValue, 4),
+    Props = take_anyif(Properties, Properties has "requestbody"),
+    CallerClaims = take_anyif(Claims, Claims has "objectidentifier"),
+    CallerIpAddress = take_any(CallerIpAddress)
+    by AssignmentPath, Caller
+| where Statuses has_any ("Success", "Succeeded")
+| where isnotempty(Props)
+| extend Body = parse_json(tostring(parse_json(Props).requestbody))
+| extend PrincipalId = tolower(tostring(coalesce(Body.Properties.PrincipalId, Body.properties.principalId)))
+| extend PrincipalType = tostring(coalesce(Body.Properties.PrincipalType, Body.properties.principalType))
+| extend RoleDefinitionPath = tostring(coalesce(Body.Properties.RoleDefinitionId, Body.properties.roleDefinitionId))
+| extend Scope = tolower(tostring(coalesce(Body.Properties.Scope, Body.properties.scope, split(AssignmentPath, "/providers/microsoft.authorization/roleassignments/")[0])))
+| extend RoleId = tolower(tostring(split(RoleDefinitionPath, "/")[-1]))
+| where isnotempty(PrincipalId) and isnotempty(RoleId)
+| extend CallerObjectId = tolower(tostring(parse_json(CallerClaims)["http://schemas.microsoft.com/identity/claims/objectidentifier"]))
+| extend CallerIpPrefix = IpPrefix(CallerIpAddress)
+| extend ScopeTier = case(
+    Scope == "/" or Scope startswith "/providers/microsoft.management/managementgroups", "TenantRootOrMG",
+    Scope matches regex @"^/subscriptions/[0-9a-f-]+$", "Subscription",
+    Scope has_cs "resourcegroups" and not(Scope has_cs "providers"), "ResourceGroup",
+    "Resource")
+| lookup kind=leftouter (RoleTiers) on RoleId
+| join kind=leftouter (IdentitySnapshot) on $left.PrincipalId == $right.AccountObjectId
+| join kind=leftouter (CallerNetworkHistory) on Caller
+| extend S_RootScope = iff(ScopeTier == "TenantRootOrMG", W_RootScope, 0)
+| extend S_SubScope = iff(ScopeTier == "Subscription", W_SubScope, 0)
+| extend S_ControlPlane = iff(RoleTier == "ControlPlane", W_ControlPlaneRole, 0)
+| extend S_HighImpact = iff(RoleTier == "HighImpact", W_HighImpactRole, 0)
+| extend S_Unlisted = iff(isempty(RoleTier) and ScopeTier in ("TenantRootOrMG", "Subscription"), W_UnlistedRole, 0)
+| extend S_SelfGrant = iff(isnotempty(CallerObjectId) and CallerObjectId == PrincipalId, W_SelfGrant, 0)
+| extend S_Guest = iff(UserType =~ "Guest", W_GuestGrantee, 0)
+| extend S_Fresh = iff(isnotempty(AccountCreationTime) and AccountCreationTime > ago(FreshAccountDays), W_FreshGrantee, 0)
+| extend S_NewIp = iff(Caller contains "@" and isnotempty(KnownPrefixes) and not(set_has_element(KnownPrefixes, CallerIpPrefix)), W_NewCallerIp, 0)
+| extend RiskScore = S_RootScope + S_SubScope + S_ControlPlane + S_HighImpact + S_Unlisted + S_SelfGrant + S_Guest + S_Fresh + S_NewIp
+| where RiskScore >= FireThreshold
+| extend Risk_1 = iff(S_RootScope > 0, "Assignment at tenant root or management group scope", "")
+| extend Risk_2 = iff(S_SubScope > 0, "Assignment at subscription scope", "")
+| extend Risk_3 = iff(S_ControlPlane > 0, strcat("Control plane role: ", RoleName), "")
+| extend Risk_4 = iff(S_HighImpact > 0, strcat("High impact role: ", RoleName), "")
+| extend Risk_5 = iff(S_Unlisted > 0, "Unclassified role at broad scope", "")
+| extend Risk_6 = iff(S_SelfGrant > 0, "Caller granted the role to their own account", "")
+| extend Risk_7 = iff(S_Guest > 0, "Grantee is a guest account", "")
+| extend Risk_8 = iff(S_Fresh > 0, strcat("Grantee account created ", format_datetime(AccountCreationTime, "yyyy-MM-dd")), "")
+| extend Risk_9 = iff(S_NewIp > 0, "Caller network not seen in the baseline window", "")
+| extend RiskIndicators = trim(@"\s\|\s*$", strcat(
+    iff(isnotempty(Risk_1), strcat(Risk_1, " | "), ""),
+    iff(isnotempty(Risk_2), strcat(Risk_2, " | "), ""),
+    iff(isnotempty(Risk_3), strcat(Risk_3, " | "), ""),
+    iff(isnotempty(Risk_4), strcat(Risk_4, " | "), ""),
+    iff(isnotempty(Risk_5), strcat(Risk_5, " | "), ""),
+    iff(isnotempty(Risk_6), strcat(Risk_6, " | "), ""),
+    iff(isnotempty(Risk_7), strcat(Risk_7, " | "), ""),
+    iff(isnotempty(Risk_8), strcat(Risk_8, " | "), ""),
+    iff(isnotempty(Risk_9), strcat(Risk_9, " | "), "")))
+| extend GranteeDisplay = coalesce(AccountDisplayName, AccountUPN, PrincipalId)
+| extend Name = tostring(split(Caller, "@", 0)[0])
+| extend UPNSuffix = tostring(split(Caller, "@", 1)[0])
+| project StartTime, EndTime, Caller, CallerIpAddress, Name, UPNSuffix,
+    PrincipalId,
+    PrincipalType = iff(isnotempty(PrincipalType), PrincipalType, iff(isnotempty(AccountUPN), "User", "Unknown")),
+    GranteeUpn = AccountUPN, GranteeDisplay,
+    GranteeUserType = UserType, GranteeCreated = AccountCreationTime,
+    RoleName = coalesce(RoleName, strcat("Unlisted role ", RoleId)), RoleId,
+    Scope, ScopeTier, RiskScore, RiskIndicators
+| sort by RiskScore desc, EndTime desc

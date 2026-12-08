@@ -1,0 +1,167 @@
+// =====================================================================
+// TI Mapped IP - Successful Sign-in
+// =====================================================================
+// Description : Fires when an account successfully signs in from an IP listed in threat intelligence, scored by what
+//               makes the success dangerous: single-factor authentication, Entra sign-in risk, a privileged account,
+//               a spray backdrop from the same address, indicator confidence and token-replay shape. Failed attempts
+//               from listed IPs are context columns, never candidates, because a blocked spray from known-bad
+//               infrastructure is internet weather. Indicator values are lowercased so IPv6 matches work, revoked
+//               and expired indicators are honoured, and indicators without an expiry stay valid instead of being
+//               dropped.
+// Type        : Detection
+//
+// Tables      : SigninLogs, AADNonInteractiveUserSignInLogs, ThreatIntelIndicators, IdentityInfo
+// Connectors  : Microsoft Entra ID (SignInLogs, NonInteractiveUserSignInLogs); Threat Intelligence
+//               (ThreatIntelIndicators); Microsoft Sentinel UEBA (IdentityInfo)
+// License     : Microsoft Sentinel; Microsoft Entra ID P1 (sign-in logs); P2 recommended (sign-in risk, UEBA).
+//               Without P2 the HighRiskSignIn and PrivilegedAccount signals stay silent
+//
+// Tuning      : - Query period must be P14D - the 14d indicator and identity lookups only resolve if the rule looks
+//                 back that far.
+//               - ConfidenceFloor - indicator confidence that counts as high; align to your feeds.
+//               - SprayFloor - distinct accounts failed against from one IP that count as a spray backdrop.
+//               - SensitiveRoles - the roles that make a signed-in account privileged.
+//               - BusinessStart / BusinessEnd - local working hours; TimeGenerated is UTC.
+//               - Raise W_HighConfidence to 2 if your feeds are curated and you want MFA-protected successes from
+//                 high-confidence indicators to fire alone.
+//
+// Known FPs   : - Staff on commercial VPNs or Tor whose egress IP sits in a feed: an MFA-protected, low-risk success
+//                 scores below threshold and stays silent.
+//               - Corporate egress IPs recycled onto low-grade lists: same handling; check TiSources in the row and
+//                 clean the feed rather than the rule.
+//               - A pentest or red team signing in single-factor from flagged infrastructure fires, as it should.
+//
+// Author      : Bartosz Wysocki | https://www.itprofessor.cloud
+// Version     : 1.0 | 2026-07-04
+// =====================================================================
+let DetectionWindow = 1h;
+let TiLookback = 14d;             // indicator ingestion window; the rule query period must match
+let IdentityLookback = 14d;       // full UEBA sync cycle, for roles and department
+let ConfidenceFloor = 75;         // indicator confidence that counts as high
+let SprayFloor = 5;               // distinct accounts failed against from one IP in the window
+let BusinessStart = 7;
+let BusinessEnd = 19;
+let FireThreshold = 2;
+// Scoring weights - the success is the gate; these decide whether it is worth an analyst
+let W_NoMfa = 3;                  // interactive success that satisfied only a single factor
+let W_HighRisk = 2;               // Entra scored the successful sign-in medium or high
+let W_Privileged = 2;             // the account holds a sensitive directory role
+let W_SprayBackdrop = 2;          // the same IP also failed against several other accounts
+let W_HighConfidence = 1;         // indicator confidence at or above ConfidenceFloor
+let W_NonInteractiveOnly = 1;     // success arrived only through non-interactive flows; token-replay shape
+let W_OffHours = 1;               // activity outside working hours
+let SensitiveRoles = dynamic([
+"Global Administrator", "Privileged Role Administrator", "Privileged Authentication Administrator",
+"Security Administrator", "User Administrator", "Application Administrator",
+"Cloud Application Administrator", "Hybrid Identity Administrator",
+"Exchange Administrator", "SharePoint Administrator", "Intune Administrator"
+]);
+// Sign-ins in the window, both flavours, IPs lowercased so IPv6 can ever match an indicator
+let WindowSignins = materialize(union isfuzzy=true
+    (SigninLogs
+        | where TimeGenerated > ago(DetectionWindow)
+        | extend IsInteractive = true),
+    (AADNonInteractiveUserSignInLogs
+        | where TimeGenerated > ago(DetectionWindow)
+        | extend Status = todynamic(Status), LocationDetails = todynamic(LocationDetails)
+        | extend IsInteractive = false)
+    | extend IPAddress = tolower(IPAddress)
+    | extend UserPrincipalName = tolower(UserPrincipalName)
+    | extend IsSuccess = tostring(ResultType) == "0"
+    | extend AuthReq = tostring(AuthenticationRequirement)
+    | extend IsRisky = tostring(RiskLevelDuringSignIn) in ("high", "medium")
+    | extend Country = tostring(LocationDetails.countryOrRegion)
+    | extend HourOfDay = datetime_part("Hour", TimeGenerated)
+    | extend OffHoursEvent = HourOfDay < BusinessStart or HourOfDay >= BusinessEnd or dayofweek(TimeGenerated) in (0d, 6d)
+);
+let SigninIpSet = toscalar(WindowSignins | summarize make_set(IPAddress, 1000000));
+// Active, unrevoked, unexpired IP indicators seen against the window's IPs, one row per IP.
+// Lowercase both sides; indicators without an expiry stay valid instead of being dropped
+let TI = ThreatIntelIndicators
+    | where TimeGenerated > ago(TiLookback)
+    | extend IndicatorType = replace(@"\[|\]|\""", "", tostring(split(ObservableKey, ":", 0)))
+    | where IndicatorType in ("ipv4-addr", "ipv6-addr", "network-traffic")
+    | extend TiIp = tolower(trim(" ", ObservableValue))
+    | where TiIp in (SigninIpSet)
+    | summarize arg_max(TimeGenerated, *) by Id, ObservableValue
+    | where IsActive == true and Revoked != true
+    | where isnull(ValidUntil) or ValidUntil > now()
+    | extend Description = tostring(parse_json(Data).description)
+    | where Description !contains_cs "State: inactive;" and Description !contains_cs "State: falsepos;"
+    | extend ActivityGroup = extract(@"ActivityGroup:(\S+)", 1, tostring(parse_json(Data).labels))
+    | summarize
+        MaxConfidence = max(Confidence),
+        TiSources = make_set(SourceSystem, 10),
+        TiDescriptions = make_set(Description, 5),
+        ActivityGroups = make_set_if(ActivityGroup, isnotempty(ActivityGroup), 5),
+        TiIds = make_set(Id, 10),
+        LatestValidUntil = max(ValidUntil)
+      by TiIp;
+// Per-IP failure context: who else this address went after in the same window
+let IpContext = WindowSignins
+    | summarize FailedCount = countif(IsSuccess == false),
+                TargetedUsers = dcountif(UserPrincipalName, IsSuccess == false)
+      by IPAddress;
+// Account context for the signed-in user
+let IdentityContext = IdentityInfo
+    | where TimeGenerated > ago(IdentityLookback)
+    | summarize arg_max(TimeGenerated, AssignedRoles, Department, UserType) by AccountUPN = tolower(AccountUPN);
+// Successful sign-ins from listed IPs, one row per account and IP, scored
+WindowSignins
+| where IsSuccess
+| summarize
+    StartTime = min(TimeGenerated),
+    EndTime = max(TimeGenerated),
+    SuccessCount = count(),
+    InteractiveSuccess = countif(IsInteractive),
+    SingleFactorCnt = countif(IsInteractive and AuthReq =~ "singleFactorAuthentication"),
+    RiskySuccesses = countif(IsRisky),
+    Apps = make_set(AppDisplayName, 10),
+    Country = take_any(Country),
+    OffHoursCount = countif(OffHoursEvent)
+  by UserPrincipalName, IPAddress
+| join kind=inner TI on $left.IPAddress == $right.TiIp
+| join kind=leftouter IpContext on IPAddress
+| join kind=leftouter IdentityContext on $left.UserPrincipalName == $right.AccountUPN
+| extend UserRoles = tostring(AssignedRoles)
+| extend sNoMfa = SingleFactorCnt > 0
+| extend sHighRisk = RiskySuccesses > 0
+| extend sPrivileged = UserRoles has_any (SensitiveRoles)
+| extend sSpray = TargetedUsers >= SprayFloor
+| extend sHighConf = MaxConfidence >= ConfidenceFloor
+| extend sNonInteractive = InteractiveSuccess == 0
+| extend sOffHours = OffHoursCount > 0
+| extend RiskScore =
+      iff(sNoMfa, W_NoMfa, 0)
+    + iff(sHighRisk, W_HighRisk, 0)
+    + iff(sPrivileged, W_Privileged, 0)
+    + iff(sSpray, W_SprayBackdrop, 0)
+    + iff(sHighConf, W_HighConfidence, 0)
+    + iff(sNonInteractive, W_NonInteractiveOnly, 0)
+    + iff(sOffHours, W_OffHours, 0)
+| where RiskScore >= FireThreshold
+| extend Name = tostring(split(UserPrincipalName, "@", 0)[0]), UPNSuffix = tostring(split(UserPrincipalName, "@", 1)[0])
+| extend Risk_1 = iff(sNoMfa, "SingleFactorSuccess", "")
+| extend Risk_2 = iff(sHighRisk, "HighRiskSignIn", "")
+| extend Risk_3 = iff(sPrivileged, "PrivilegedAccount", "")
+| extend Risk_4 = iff(sSpray, "SprayBackdrop", "")
+| extend Risk_5 = iff(sHighConf, "HighConfidenceIoc", "")
+| extend Risk_6 = iff(sNonInteractive, "NonInteractiveOnly", "")
+| extend Risk_7 = iff(sOffHours, "OffHoursActivity", "")
+| extend RiskIndicators = trim(@"\s\|\s*$", strcat(
+    iff(isnotempty(Risk_1), strcat(Risk_1, " | "), ""),
+    iff(isnotempty(Risk_2), strcat(Risk_2, " | "), ""),
+    iff(isnotempty(Risk_3), strcat(Risk_3, " | "), ""),
+    iff(isnotempty(Risk_4), strcat(Risk_4, " | "), ""),
+    iff(isnotempty(Risk_5), strcat(Risk_5, " | "), ""),
+    iff(isnotempty(Risk_6), strcat(Risk_6, " | "), ""),
+    iff(isnotempty(Risk_7), strcat(Risk_7, " | "), "")
+))
+| project
+    StartTime, EndTime, RiskScore, RiskIndicators,
+    UserPrincipalName, Name, UPNSuffix, IPAddress, Country,
+    SuccessCount, InteractiveSuccess, SingleFactorCnt, RiskySuccesses,
+    FailedCount, TargetedUsers, Apps,
+    MaxConfidence, TiSources, TiDescriptions, ActivityGroups, TiIds, LatestValidUntil,
+    UserRoles, Department, UserType, OffHoursCount
+| sort by RiskScore desc, EndTime desc

@@ -1,0 +1,116 @@
+{
+    "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+    "contentVersion": "1.0.0.0",
+    "parameters": {
+        "workspace": {
+            "type": "String"
+        }
+    },
+    "resources": [
+        {
+            "id": "[concat(resourceId('Microsoft.OperationalInsights/workspaces/providers', parameters('workspace'), 'Microsoft.SecurityInsights'),'/alertRules/failed-logon-account-burst')]",
+            "name": "[concat(parameters('workspace'),'/Microsoft.SecurityInsights/failed-logon-account-burst')]",
+            "type": "Microsoft.OperationalInsights/workspaces/providers/alertRules",
+            "kind": "Scheduled",
+            "apiVersion": "2023-12-01-preview",
+            "properties": {
+                "displayName": "Failed Logon Burst Against a Valid Account - Windows",
+                "description": "Rebuild of the Microsoft rule Failed logon attempts by valid accounts within 10 mins. Keeps the account as the subject, as the original intends, and repairs the counting: 4625 failures are totalled per account across every source, host and substatus instead of fragmenting across them, so the threshold is reached by the account rather than by a narrow slice of its events. Only attack-shaped reasons (bad password, unknown user name, locked, disabled, unauthorised workstation or hours) feed the burst, while operational reasons (expired password or account, must-change, clock skew, service faults) are counted and reported as context but never trigger. Non-existent accounts (substatus 0xc0000064) remain excluded because a name that does not exist is not a valid account. On top of the burst the rule scores privileged targets, distributed origins, external sources, lockout pressure, multiple destination hosts and off-hours timing into RiskScore, gated at FireThreshold, with the firing reasons written to RiskIndicators.\n\nTABLES: SecurityEvent, WindowsEvent, IdentityInfo\nCONNECTORS: Security Events via AMA or Windows Security Events (SecurityEvent / WindowsEvent); Microsoft Sentinel UEBA (IdentityInfo)\nLICENSE: Microsoft Sentinel with Windows security event collection. UEBA is enrichment only; without it the admin-targeted signal stays silent and every other signal still reads the event data.\n\nTUNING:\n1. Query period must stay at P14D; the 14 day identity lookup only resolves if the rule looks back that far. The API requires a frequency of at least 1 hour once the period reaches 2 days, so the rule runs hourly and DetectionWindow holds the burst to the last hour so nothing is double counted.\n2. DetectionWindow - keep equal to the run frequency; the burst window.\n3. AttackFailFloor - attack-class failures against one account that make it a burst; raise in large domains with chatty legacy applications.\n4. LowActivityFloor - attack-class failures that earn an account a scored row at all; combinations such as a privileged target with an external source can fire below the full burst.\n5. MultiSourceFloor - distinct origins before the account counts as distributed; three, not two, because two origins is what a phone and a laptop look like after a password change.\n6. BusinessStart / BusinessEnd - local working hours; TimeGenerated is UTC, shift to your tenant.\n7. SensitiveRoles - align with the groups that matter in your directory, including on-premises Domain Admins and Account Operators.\n\nKNOWN FALSE POSITIVES:\n1. A cached credential retrying after a password change - bad password reasons from one or two devices; below MultiSourceFloor it needs the full burst to fire and the indicators name the shape instantly.\n2. A service account with an expired secret - operational reasons dominate, the attack failure count stays low and the row never reaches scoring.\n3. A scheduled task holding a stale secret - bad password class from one source and one host with batch logon type; fix the configuration or exclude the Sam name.\n\nINVESTIGATION STEPS:\n1. Read RiskIndicators first; AdminAccountTargeted with MultipleSources or ExternalSource goes to the top of the queue.\n2. Check SubStatuses; bad password and unknown user name mean guessing, lockout codes mean pressure past a lockout threshold.\n3. Review SourceList and TargetHosts; one source and one host with batch logon type points at a stale stored credential.\n4. Check HeldRoles and confirm whether the targeted account is privileged.\n5. Hunt for a successful 4624 for the same account from the same source in the same window; success after the burst is the incident.\n6. If the failures are operational, raise an operations ticket for the credential and close.\n\nBLIND SPOTS:\nLow and slow guessing under the one hour detection window; catch it with a scheduled hunt over a longer period. Password spraying across many accounts belongs to a sibling rule pivoted on the source. Cloud sign-in brute force lives in SigninLogs. NAT collapses many machines into one source, so MultipleSources can stay silent when pressure is genuinely distributed.\n\nAuthor: Bartosz Wysocki | https://www.itprofessor.cloud\nVersion: 1.0 | 2026-07-18",
+                "severity": "Medium",
+                "enabled": true,
+                "query": "// =====================================================================\n// Failed Logon Burst Against a Valid Account - Windows\n// =====================================================================\n// Tables  : SecurityEvent, WindowsEvent, IdentityInfo\n// License : Microsoft Sentinel; Windows security event collection; UEBA enrichment only\n// Tuning  : see rule description for full tuning notes\n// Author  : Bartosz Wysocki | itprofessor.cloud\n// Version : 1.0 | 2026-07-18\n// =====================================================================\nlet DetectionWindow = 1h;         // the burst window; keep equal to the run frequency\nlet IdentityLookback = 14d;       // full UEBA sync cycle, for roles held by the targeted account\nlet AttackFailFloor = 20;         // attack-class failures against one account that make it a burst\nlet LowActivityFloor = 10;        // attack-class failures that earn an account a scored row\nlet MultiSourceFloor = 3;         // distinct origins before the account counts as distributed\nlet BusinessStart = 7;\nlet BusinessEnd = 19;\nlet FireThreshold = 3;\n// Scoring weights - the burst fires alone; everything else stacks for triage\nlet W_AttackBurst = 3;            // attack-class failures at or above AttackFailFloor\nlet W_AdminTargeted = 2;          // the targeted account holds a sensitive role\nlet W_MultiSource = 2;            // MultiSourceFloor or more distinct origins; distributed guessing\nlet W_ExternalSource = 2;         // at least one public origin; internet-facing pressure\nlet W_LockoutReasons = 1;         // locked or disabled reasons present; pressure past a lockout\nlet W_MultiHost = 1;              // the account was tried on more than one computer\nlet W_OffHours = 1;               // activity outside working hours\n// Substatus codes that mean an authentication attack rather than an operational hiccup.\n// 0xc0000064 (account does not exist) is excluded upstream, as the original excludes it:\n// a name that does not exist is not a valid account, and its failures belong to an\n// enumeration detection, not this one\nlet AttackSubStatus = dynamic([\n\"0xc000006a\",   // bad password\n\"0xc000006d\",   // bad user name or password\n\"0xc000006e\",   // unknown user name or bad password\n\"0xc0000070\",   // unauthorised workstation\n\"0xc000006f\",   // logon outside authorised hours\n\"0xc0000234\",   // account locked\n\"0xc0000072\",   // account disabled\n\"0xc000015b\",   // logon type not granted\n\"0xc0000413\"    // blocked by authentication firewall\n]);\nlet OperationalSubStatus = dynamic([\n\"0xc0000071\",   // expired password\n\"0xc0000193\",   // expired account\n\"0xc0000224\",   // must change password at next logon\n\"0xc000005e\",   // no logon servers available\n\"0xc0000133\",   // clock skew between DC and client\n\"0xc0000192\",   // Netlogon service not started\n\"0xc000018c\",   // trust relationship failed\n\"0xc00000dc\",   // Sam server in the wrong state\n\"0xc00002ee\",   // an error occurred during logon\n\"0xc0000225\"    // a Windows bug, per Microsoft, and not a risk\n]);\nlet LockoutSubStatus = dynamic([\"0xc0000234\", \"0xc0000072\"]);\nlet SensitiveRoles = dynamic([\n\"Global Administrator\", \"Privileged Role Administrator\", \"Privileged Authentication Administrator\",\n\"Security Administrator\", \"User Administrator\", \"Domain Admins\", \"Enterprise Admins\",\n\"Exchange Administrator\", \"SharePoint Administrator\", \"Intune Administrator\", \"Account Operators\"\n]);\n// Normalised 4625 events from both collectors, one shape. LogonType is cast to int on both\n// sides; leave int against string across the fuzzy union and the column splits into\n// LogonType_int and LogonType_string, and later references fail to resolve\nlet FailedLogons = materialize(union isfuzzy=true\n    (SecurityEvent\n        | where TimeGenerated > ago(DetectionWindow)\n        | where EventID == 4625 and AccountType =~ \"User\"\n        | where SubStatus !~ \"0xc0000064\" and TargetAccount !in (\"\\\\\", \"-\\\\-\")\n        | project TimeGenerated, TargetAccount, TargetUserName, TargetDomainName, Computer,\n                  SubStatus = tolower(SubStatus), IpAddress, WorkstationName,\n                  LogonType = toint(LogonType)),\n    (WindowsEvent\n        | where TimeGenerated > ago(DetectionWindow)\n        | where EventID == 4625 and not(EventData has \"0xc0000064\")\n        | extend TargetUserSid = tostring(EventData.TargetUserSid)\n        | extend AccountType = case(tostring(EventData.TargetUserName) endswith \"$\" or TargetUserSid in (\"S-1-5-18\", \"S-1-5-19\", \"S-1-5-20\"), \"Machine\", isempty(TargetUserSid), \"\", \"User\")\n        | where AccountType =~ \"User\"\n        | extend TargetUserName = tostring(EventData.TargetUserName)\n        | extend TargetDomainName = tostring(EventData.TargetDomainName)\n        | extend TargetAccount = strcat(TargetDomainName, \"\\\\\", TargetUserName)\n        | where TargetAccount !in (\"\\\\\", \"-\\\\-\")\n        | project TimeGenerated, TargetAccount, TargetUserName, TargetDomainName, Computer,\n                  SubStatus = tolower(tostring(EventData.SubStatus)),\n                  IpAddress = tostring(EventData.IpAddress),\n                  WorkstationName = tostring(EventData.WorkstationName),\n                  LogonType = toint(EventData.LogonType))\n    | extend SourceIp = iff(isnotempty(IpAddress) and IpAddress !in (\"-\", \"::1\", \"127.0.0.1\"), IpAddress, \"\")\n    | extend Source = iff(isnotempty(SourceIp), SourceIp, strcat(\"host:\", tolower(WorkstationName)))\n    | where isnotempty(Source) and Source != \"host:\"\n    | extend IsAttackFail = SubStatus in (AttackSubStatus)\n    | extend IsOperationalFail = SubStatus in (OperationalSubStatus)\n    | extend IsLockout = SubStatus in (LockoutSubStatus)\n    | extend IsExternalIp = isnotempty(SourceIp) and not(ipv4_is_private(SourceIp))\n    | extend HourOfDay = datetime_part(\"Hour\", TimeGenerated)\n    | extend OffHoursEvent = HourOfDay < BusinessStart or HourOfDay >= BusinessEnd or dayofweek(TimeGenerated) in (0d, 6d)\n);\n// Roles held by each account, from UEBA. Absent UEBA the lookup returns nothing and the\n// admin signal stays silent; every other signal reads the event data\nlet IdentityContext = IdentityInfo\n    | where TimeGenerated > ago(IdentityLookback)\n    | summarize arg_max(TimeGenerated, AssignedRoles) by AccountKey = tolower(AccountName);\n// One row per targeted account, scored on the shape of the failures against it\nFailedLogons\n| summarize\n    StartTime = min(TimeGenerated),\n    EndTime = max(TimeGenerated),\n    TotalFailures = count(),\n    AttackFailures = countif(IsAttackFail),\n    OperationalFails = countif(IsOperationalFail),\n    LockoutFailures = countif(IsLockout),\n    DistinctSources = dcount(Source),\n    DistinctHosts = dcount(Computer),\n    SourceList = make_set(Source, 15),\n    TargetHosts = make_set(Computer, 15),\n    SubStatuses = make_set(SubStatus, 15),\n    LogonTypes = make_set(LogonType, 10),\n    ExternalCount = countif(IsExternalIp),\n    SampleIp = take_anyif(SourceIp, isnotempty(SourceIp)),\n    SampleHost = take_any(Computer),\n    OffHoursCount = countif(OffHoursEvent)\n  by TargetAccount, TargetUserName, TargetDomainName\n| where AttackFailures >= LowActivityFloor\n| extend AccountKey = tolower(TargetUserName)\n| lookup kind=leftouter IdentityContext on AccountKey\n| extend HeldRoles = tostring(AssignedRoles)\n| extend sBurst = AttackFailures >= AttackFailFloor\n| extend sAdminTargeted = HeldRoles has_any (SensitiveRoles)\n| extend sMultiSource = DistinctSources >= MultiSourceFloor\n| extend sExternal = ExternalCount > 0\n| extend sLockout = LockoutFailures > 0\n| extend sMultiHost = DistinctHosts > 1\n| extend sOffHours = OffHoursCount > 0\n| extend RiskScore =\n      iff(sBurst, W_AttackBurst, 0)\n    + iff(sAdminTargeted, W_AdminTargeted, 0)\n    + iff(sMultiSource, W_MultiSource, 0)\n    + iff(sExternal, W_ExternalSource, 0)\n    + iff(sLockout, W_LockoutReasons, 0)\n    + iff(sMultiHost, W_MultiHost, 0)\n    + iff(sOffHours, W_OffHours, 0)\n| where RiskScore >= FireThreshold\n| extend Risk_1 = iff(sBurst, \"AttackFailureBurst\", \"\")\n| extend Risk_2 = iff(sAdminTargeted, \"AdminAccountTargeted\", \"\")\n| extend Risk_3 = iff(sMultiSource, \"MultipleSources\", \"\")\n| extend Risk_4 = iff(sExternal, \"ExternalSource\", \"\")\n| extend Risk_5 = iff(sLockout, \"LockoutReasons\", \"\")\n| extend Risk_6 = iff(sMultiHost, \"MultipleHosts\", \"\")\n| extend Risk_7 = iff(sOffHours, \"OffHoursActivity\", \"\")\n| extend RiskIndicators = trim(@\"\\s\\|\\s*$\", strcat(\n    iff(isnotempty(Risk_1), strcat(Risk_1, \" | \"), \"\"),\n    iff(isnotempty(Risk_2), strcat(Risk_2, \" | \"), \"\"),\n    iff(isnotempty(Risk_3), strcat(Risk_3, \" | \"), \"\"),\n    iff(isnotempty(Risk_4), strcat(Risk_4, \" | \"), \"\"),\n    iff(isnotempty(Risk_5), strcat(Risk_5, \" | \"), \"\"),\n    iff(isnotempty(Risk_6), strcat(Risk_6, \" | \"), \"\"),\n    iff(isnotempty(Risk_7), strcat(Risk_7, \" | \"), \"\")\n))\n| project\n    StartTime, EndTime, RiskScore, RiskIndicators,\n    TargetAccount, TargetUserName, TargetDomainName, HeldRoles,\n    TotalFailures, AttackFailures, OperationalFails, LockoutFailures,\n    DistinctSources, DistinctHosts, SourceList, SampleIp, SampleHost,\n    TargetHosts, SubStatuses, LogonTypes, OffHoursCount\n| sort by RiskScore desc, AttackFailures desc",
+                "queryFrequency": "PT1H",
+                "queryPeriod": "P14D",
+                "triggerOperator": "GreaterThan",
+                "triggerThreshold": 0,
+                "suppressionDuration": "PT1H",
+                "suppressionEnabled": false,
+                "startTimeUtc": null,
+                "tactics": [
+                    "CredentialAccess"
+                ],
+                "techniques": [
+                    "T1110"
+                ],
+                "subTechniques": [
+                    "T1110.001"
+                ],
+                "alertRuleTemplateName": null,
+                "incidentConfiguration": {
+                    "createIncident": true,
+                    "groupingConfiguration": {
+                        "enabled": true,
+                        "reopenClosedIncident": false,
+                        "lookbackDuration": "PT6H",
+                        "matchingMethod": "Selected",
+                        "groupByEntities": [
+                            "Account"
+                        ],
+                        "groupByAlertDetails": null,
+                        "groupByCustomDetails": null
+                    }
+                },
+                "eventGroupingSettings": {
+                    "aggregationKind": "AlertPerResult"
+                },
+                "alertDetailsOverride": {
+                    "alertDisplayNameFormat": "Failed logon burst against {{TargetAccount}} - risk score {{RiskScore}}",
+                    "alertDescriptionFormat": "Account {{TargetAccount}} took {{AttackFailures}} attack-class failures. Risk indicators: {{RiskIndicators}}."
+                },
+                "customDetails": {
+                    "RiskScore": "RiskScore",
+                    "RiskIndicators": "RiskIndicators",
+                    "TargetAccount": "TargetAccount",
+                    "HeldRoles": "HeldRoles",
+                    "TotalFailures": "TotalFailures",
+                    "AttackFailures": "AttackFailures",
+                    "OperationalFails": "OperationalFails",
+                    "LockoutFailures": "LockoutFailures",
+                    "DistinctSources": "DistinctSources",
+                    "DistinctHosts": "DistinctHosts",
+                    "SourceList": "SourceList",
+                    "SampleIp": "SampleIp",
+                    "TargetHosts": "TargetHosts",
+                    "SubStatuses": "SubStatuses",
+                    "LogonTypes": "LogonTypes",
+                    "OffHoursCount": "OffHoursCount"
+                },
+                "entityMappings": [
+                    {
+                        "entityType": "Account",
+                        "fieldMappings": [
+                            {
+                                "identifier": "Name",
+                                "columnName": "TargetUserName"
+                            },
+                            {
+                                "identifier": "NTDomain",
+                                "columnName": "TargetDomainName"
+                            }
+                        ]
+                    },
+                    {
+                        "entityType": "IP",
+                        "fieldMappings": [
+                            {
+                                "identifier": "Address",
+                                "columnName": "SampleIp"
+                            }
+                        ]
+                    },
+                    {
+                        "entityType": "Host",
+                        "fieldMappings": [
+                            {
+                                "identifier": "HostName",
+                                "columnName": "SampleHost"
+                            }
+                        ]
+                    }
+                ],
+                "sentinelEntitiesMappings": null,
+                "templateVersion": null
+            }
+        }
+    ]
+}

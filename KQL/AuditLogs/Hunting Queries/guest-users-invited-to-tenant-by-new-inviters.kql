@@ -1,0 +1,135 @@
+// =====================================================================
+// Suspicious Guest Invitation Activity
+// =====================================================================
+// Description : Detects successful external guest invitations where the combination of inviter state and invitation
+//               shape indicates possible account abuse, insider staging or unwanted external persistence, instead of
+//               alerting on every first-time inviter. Weighted signals cover the inviter being a guest account,
+//               risky sign-ins by the inviter within the last day, invitations landing on consumer mail domains,
+//               invitation bursts, a newly created inviter account, and the inviter not having invited anyone in the
+//               prior 14 days. An alert fires only when the accumulated RiskScore reaches the FireThreshold.
+// Type        : Detection
+//
+// Tables      : AuditLogs, SigninLogs, IdentityInfo
+// Connectors  : Microsoft Entra ID (Audit Logs, Sign-in Logs); UEBA enabled for IdentityInfo
+// License     : Entra ID P1 for log export; P2 adds the risky sign-in signal; UEBA adds inviter directory context
+//               and the account age signal
+//
+// Tuning      : - Query period must be P14D - the 14d inviter baseline and identity lookups only resolve if the rule
+//                 looks back that far.
+//               - DetectionWindow must match the rule frequency (PT1H) so each invitation is scored once.
+//               - BurstThreshold controls the invitation volume treated as a burst; raise it for tenants with heavy
+//                 B2B onboarding.
+//               - FreeMailDomains should be extended with the consumer providers your user base actually uses.
+//               - FireThreshold at 5 means guest inviters and risky inviters alert alone while soft signals must
+//                 stack.
+//
+// Known FPs   : - Recruiters and events teams inviting candidates on consumer mailboxes alert once on their first
+//                 invitation, then drop into the baseline and stay silent.
+//               - Onboarding waves produce a burst signal only, which stays below threshold for established
+//                 inviters.
+//
+// Author      : Bartosz Wysocki | https://www.itprofessor.cloud
+// Version     : 1.0 | 2026-07-24
+// =====================================================================
+let DetectionWindow = 1h;        // must match the rule frequency so each invitation is scored once
+let BaselineWindow = 14d;        // must match the rule query period; platform cap is P14D
+let BurstWindow = 1d;            // window for counting invitation volume per inviter
+let BurstThreshold = 5;          // invitations within BurstWindow treated as a burst
+let IdentityLookback = 14d;      // how far back to resolve IdentityInfo snapshots
+let RiskLookback = 1d;           // window for risky sign-ins by the inviter; needs Entra ID P2
+// Scoring: serious signals clear FireThreshold alone; soft signals only stack
+let FireThreshold = 5;
+let W_GuestInviter = 5;          // the inviter is itself a guest account
+let W_RiskyInviter = 5;          // the inviter had medium or high risk sign-ins in the last day
+let W_FreeMailGuest = 3;         // an invited guest lands on a consumer mail domain
+let W_InviteBurst = 3;           // invitation volume at or above BurstThreshold in BurstWindow
+let W_NewAccount = 2;            // the inviter account was created inside the last 14 days
+let W_NewInviter = 2;            // no invitations from this account in the prior baseline
+// Consumer mail domains that rarely belong to a business partner
+let FreeMailDomains = dynamic(["gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "yahoo.com", "ymail.com", "icloud.com", "me.com", "aol.com", "proton.me", "protonmail.com", "gmx.com", "gmx.de", "mail.com", "zoho.com", "yandex.com", "qq.com", "163.com", "wp.pl", "onet.pl", "interia.pl", "o2.pl"]);
+// All successful external invitations in the query period, one row per invited guest
+let Invites = materialize(
+    AuditLogs
+    | where TimeGenerated > ago(BaselineWindow)
+    | where OperationName =~ "Invite external user"
+    | where Result =~ "success"
+    | extend InviterUPN = tostring(parse_json(tostring(InitiatedBy.user)).userPrincipalName),
+             InviterId = tostring(parse_json(tostring(InitiatedBy.user)).id),
+             InviterIP = tostring(parse_json(tostring(InitiatedBy.user)).ipAddress)
+    | where isnotempty(InviterUPN)
+    | mv-apply Target = TargetResources on (
+        where tostring(Target.type) =~ "User"
+        | project GuestUPN = tostring(Target.userPrincipalName), GuestId = tostring(Target.id)
+        | take 1
+        )
+    | extend GuestDomain = tolower(iff(GuestUPN has "#EXT#", extract(@"_([^_]+)#EXT#", 1, GuestUPN), tostring(split(GuestUPN, "@", 1)[0])))
+    | project TimeGenerated, InviterUPN, InviterId, InviterIP, GuestUPN, GuestId, GuestDomain
+);
+// Accounts that already invited guests before the current detection window
+let KnownInviters = Invites
+    | where TimeGenerated between (ago(BaselineWindow) .. ago(DetectionWindow))
+    | distinct InviterUPN;
+// Invitation volume per inviter over the burst window
+let BurstCounts = Invites
+    | where TimeGenerated > ago(BurstWindow)
+    | summarize InvitesLast24h = count() by InviterUPN;
+// Inviters with risky sign-ins; empty without Entra ID P2, which silences the signal
+let RiskyInviters = SigninLogs
+    | where TimeGenerated > ago(RiskLookback)
+    | where RiskLevelDuringSignIn in~ ("medium", "high")
+    | summarize RiskySignIns = count() by UserPrincipalName;
+// Latest directory snapshot per account for inviter context
+let InviterIdentity = IdentityInfo
+    | where TimeGenerated > ago(IdentityLookback)
+    | summarize arg_max(TimeGenerated, Department, JobTitle, AssignedRoles, UserType) by AccountUPN
+    | extend AccountCreated = column_ifexists("CreatedDateTime", datetime(null))
+    | project AccountUPN, InviterDepartment = Department, InviterJobTitle = JobTitle,
+              InviterRoles = tostring(AssignedRoles), InviterType = UserType, AccountCreated;
+Invites
+| where TimeGenerated > ago(DetectionWindow)
+| extend IsFreeMail = GuestDomain in~ (FreeMailDomains)
+| extend SampleRank = toint(IsFreeMail)
+| summarize StartTime = min(TimeGenerated), EndTime = max(TimeGenerated),
+    InviteCount = count(),
+    FreeMailInvites = countif(IsFreeMail),
+    GuestDomains = strcat_array(make_set(GuestDomain, 20), ", "),
+    arg_max(SampleRank, GuestUPN),
+    take_any(InviterId), take_any(InviterIP)
+    by InviterUPN
+| join kind=leftouter (InviterIdentity) on $left.InviterUPN == $right.AccountUPN
+| join kind=leftouter (RiskyInviters) on $left.InviterUPN == $right.UserPrincipalName
+| join kind=leftouter (BurstCounts) on InviterUPN
+| extend RiskySignIns = coalesce(RiskySignIns, 0), InvitesLast24h = coalesce(InvitesLast24h, 0)
+| extend IsGuestInviter = InviterType =~ "Guest" or InviterUPN has "#EXT#"
+| extend IsRiskyInviter = RiskySignIns > 0
+| extend IsBurst = InvitesLast24h >= BurstThreshold
+| extend IsNewAccount = isnotempty(AccountCreated) and AccountCreated > ago(BaselineWindow)
+| extend IsNewInviter = InviterUPN !in (KnownInviters)
+| extend RiskScore =
+    iff(IsGuestInviter, W_GuestInviter, 0)
+    + iff(IsRiskyInviter, W_RiskyInviter, 0)
+    + iff(FreeMailInvites > 0, W_FreeMailGuest, 0)
+    + iff(IsBurst, W_InviteBurst, 0)
+    + iff(IsNewAccount, W_NewAccount, 0)
+    + iff(IsNewInviter, W_NewInviter, 0)
+| where RiskScore >= FireThreshold
+| extend Risk_1 = iff(IsGuestInviter, "Inviter is itself a guest account", "")
+| extend Risk_2 = iff(IsRiskyInviter, strcat("Inviter had ", RiskySignIns, " risky sign-ins in the last day"), "")
+| extend Risk_3 = iff(FreeMailInvites > 0, strcat(FreeMailInvites, " invite(s) sent to consumer mail domains"), "")
+| extend Risk_4 = iff(IsBurst, strcat(InvitesLast24h, " invitations in the last day"), "")
+| extend Risk_5 = iff(IsNewAccount, "Inviter account created inside the last 14 days", "")
+| extend Risk_6 = iff(IsNewInviter, "First guest invitation from this account in 14 days", "")
+| extend RiskIndicators = trim(@"\s\|\s*$", strcat(
+    iff(isnotempty(Risk_1), strcat(Risk_1, " | "), ""),
+    iff(isnotempty(Risk_2), strcat(Risk_2, " | "), ""),
+    iff(isnotempty(Risk_3), strcat(Risk_3, " | "), ""),
+    iff(isnotempty(Risk_4), strcat(Risk_4, " | "), ""),
+    iff(isnotempty(Risk_5), strcat(Risk_5, " | "), ""),
+    iff(isnotempty(Risk_6), strcat(Risk_6, " | "), "")))
+| extend InviterName = tostring(split(InviterUPN, "@", 0)[0]), InviterUPNSuffix = tostring(split(InviterUPN, "@", 1)[0])
+| extend GuestName = tostring(split(GuestUPN, "@", 0)[0]), GuestUPNSuffix = tostring(split(GuestUPN, "@", 1)[0])
+| project StartTime, EndTime, InviterUPN, InviterName, InviterUPNSuffix, InviterId, InviterIP,
+    InviterDepartment, InviterJobTitle, InviterRoles, InviterType,
+    GuestUPN, GuestName, GuestUPNSuffix, GuestDomains, InviteCount, FreeMailInvites, InvitesLast24h,
+    RiskScore, RiskIndicators
+| sort by RiskScore desc, EndTime desc

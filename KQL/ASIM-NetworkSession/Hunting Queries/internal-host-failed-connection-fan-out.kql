@@ -1,0 +1,150 @@
+// =====================================================================
+// Internal host failed connection fan-out (ASIM Network Session)
+// =====================================================================
+// Description : Detects an internal host that suddenly fails connections to far more distinct destinations than its
+//               own history supports. The rule scores each internal source against its own hourly fan-out peak from
+//               the previous 14 days, excluding the detection window, and fires only when the fan-out is new for
+//               that source and at least one corroborating signal is present: estate-wide spread, a threat
+//               intelligence match on a destination, concentration on lateral movement ports, a port sweep, or raw
+//               volume above 5000 failures. This shape catches a compromised host mapping the estate, worm
+//               propagation, and blocked command and control fan-out, while staying silent on standing noise from
+//               monitoring platforms and scheduled scanners.
+// Type        : Detection
+//
+// Tables      : _Im_NetworkSession (ASIM parser), ThreatIntelIndicators
+// Connectors  : Any source feeding the ASIM NetworkSession schema (firewalls, NSG flow logs, Defender for Endpoint).
+//               Microsoft Defender Threat Intelligence or any TI connector feeding ThreatIntelIndicators
+// License     : MIT
+//
+// Tuning      : - ExcludedSources: add authorised vulnerability scanners and discovery platforms before enabling the
+//                 rule. A new scanner will fire once by design; confirm and allowlist it.
+//               - InternalRanges: the rule treats RFC1918 as internal. Add public or carrier grade NAT ranges your
+//                 estate uses (for example DMZ blocks) so those sources stay in scope.
+//               - MinFailures (100) and MinFanout (20): consideration floors. Raising them reduces noise and widens
+//                 the low and slow blind spot.
+//               - FanoutMultiplier (3): current fan-out must reach three times the source hourly peak. Raise to 4 or
+//                 5 if deployment churn keeps firing.
+//               - FireThreshold (8): novelty scores 6, so at least one corroborating signal is always required.
+//                 Raise to 10 to demand two strong signals.
+//               - BaselineLookback (14d): the largest lookup, so queryPeriod must stay P14D. Drop to 7d on high
+//                 volume estates to cut parser cost, and reduce queryPeriod to match.
+//               - ThreatIntelIndicators must exist in the workspace or deployment validation fails. Enable the free
+//                 Defender Threat Intelligence connector, or remove the TI_IPs block and the W_TIMatch signal.
+//
+// Known FPs   : - Newly deployed or rescoped vulnerability scanners (Nessus, Qualys, Lansweeper, Defender for
+//                 Endpoint device discovery). Fires once, then allowlist.
+//               - Configuration rollouts that point a segment at a dead endpoint; the relay fails to hundreds of new
+//                 destinations and fires once.
+//               - Sources whose parser leaks Success rows through the eventresult filter; the explicit EventResult
+//                 guard covers the known cases.
+//               - DHCP churn moving a scanner to a new address; the new address has no history and looks novel.
+//
+// Author      : Bartosz Wysocki | https://www.itprofessor.cloud
+// Version     : 1.0 | 2026-07-19
+// =====================================================================
+let DetectionWindow = 1h;          // scoring window; keep equal to the rule run frequency so events are scored once
+let DetectionStart = ago(DetectionWindow);   // derived start of the scoring window, do not edit
+let BaselineLookback = 14d;        // fan-out history per source; the largest lookup, so the rule query period must be P14D
+let MinFailures = 100;             // failed sessions in the window before a source is considered at all
+let MinFanout = 20;                // distinct destination IPs in the window before a source is considered at all
+let FanoutMultiplier = 3;          // current fan-out must reach this multiple of the source's own hourly peak
+let WideFanoutFloor = 150;         // distinct destinations treated as estate-wide sweeping
+let PortSweepFloor = 50;           // distinct destination ports treated as vertical port scanning
+let SensitiveHitsFloor = 10;       // failed sessions on lateral movement ports before that signal counts
+let HighVolumeFloor = 5000;        // the original rule's threshold, kept as a minor amplifier
+let FireThreshold = 8;             // minimum RiskScore before a row survives
+// Scoring weights: new fan-out is mandatory, the rest only stack on top of it
+let W_NewFanout = 6;               // fan-out well above the source's own hourly peak, or no failure history at all
+let W_WideFanout = 3;              // estate-wide destination spread
+let W_TIMatch = 3;                 // failed sessions towards active threat intelligence indicators
+let W_SensitivePorts = 3;          // failures concentrated on lateral movement ports
+let W_PortSweep = 2;               // vertical port scanning shape
+let W_HighVolume = 1;              // raw failure volume above the original 5000 threshold
+// Lists
+let SensitivePorts = dynamic([22, 23, 135, 139, 445, 1433, 3389, 5900, 5985, 5986]);
+let ExcludedSources = dynamic([]);   // authorised scanners and monitoring platforms, for example ["10.10.5.4"]
+let InternalRanges = dynamic(["255.255.255.255/32"]);  // extra internal ranges on top of RFC1918, for example ["100.64.0.0/10"]; keep the sentinel entry
+// Lookup: latest version of each active IP indicator; empty when no TI connector feeds the table
+let TI_IPs = ThreatIntelIndicators
+    | where TimeGenerated > ago(BaselineLookback)
+    | where ObservableKey == "ipv4-addr:value" and isnotempty(ObservableValue)
+    | summarize arg_max(TimeGenerated, ObservableValue, IsActive, ValidUntil) by Id
+    | where IsActive == true and (isnull(ValidUntil) or ValidUntil > now())
+    | distinct ObservableValue;
+// Lookup: one parser pass over the whole period; two passes push the ASIM union past the operator tree limit (CRT0015)
+// The explicit EventResult filter guards against parsers that leak Success rows through the parameter
+let Failures = materialize(
+    _Im_NetworkSession(starttime=ago(BaselineLookback), eventresult='Failure')
+    | where EventResult == "Failure"
+    | where isnotempty(SrcIpAddr) and isnotempty(DstIpAddr)
+    | where SrcIpAddr !in (ExcludedSources)
+    | where ipv4_is_private(SrcIpAddr) or ipv4_is_in_any_range(SrcIpAddr, InternalRanges)
+    | project TimeGenerated, SrcIpAddr, SrcHostname, DstIpAddr, DstPortNumber, NetworkProtocol
+);
+// Lookup: failed sessions from internal sources inside the scoring window, tagged with TI matches
+let WindowFailures = Failures
+    | where TimeGenerated >= DetectionStart
+    | extend DstSubnet = strcat_array(array_slice(split(DstIpAddr, "."), 0, 2), ".")
+    | lookup kind=leftouter (TI_IPs | extend TIHit = true) on $left.DstIpAddr == $right.ObservableValue;
+// Lookup: candidate sources crossing both consideration floors
+let Candidates = materialize(
+    WindowFailures
+    | summarize
+        TotalFailures = count(),
+        DistinctDsts = dcount(DstIpAddr),
+        DistinctPorts = dcount(DstPortNumber),
+        DistinctSubnets = dcount(DstSubnet),
+        SensitiveHits = countif(DstPortNumber in (SensitivePorts)),
+        SensitivePortsHit = make_set_if(DstPortNumber, DstPortNumber in (SensitivePorts), 10),
+        TIMatches = countif(TIHit == true),
+        TIMatchedDsts = make_set_if(DstIpAddr, TIHit == true, 10),
+        SampleDsts = make_set(DstIpAddr, 10),
+        SamplePorts = make_set(DstPortNumber, 15),
+        Protocols = make_set(NetworkProtocol, 5),
+        SrcHostname = take_anyif(SrcHostname, isnotempty(SrcHostname)),
+        StartTime = min(TimeGenerated),
+        EndTime = max(TimeGenerated)
+        by SrcIpAddr
+    | where TotalFailures >= MinFailures and DistinctDsts >= MinFanout
+);
+// Lookup: hourly fan-out history per candidate, ending at the scoring window so events cannot baseline themselves
+let BaselineProfile = Failures
+    | where TimeGenerated < DetectionStart
+    | where SrcIpAddr in ((Candidates | project SrcIpAddr))
+    | summarize HourlyFanout = dcount(DstIpAddr) by SrcIpAddr, bin(TimeGenerated, 1h)
+    | summarize BaselinePeakFanout = max(HourlyFanout), BaselineActiveHours = count() by SrcIpAddr;
+// Main pipeline: score candidates against their own history
+Candidates
+| join kind=leftouter (BaselineProfile) on SrcIpAddr
+| extend BaselinePeakFanout = coalesce(BaselinePeakFanout, 0), BaselineActiveHours = coalesce(BaselineActiveHours, 0)
+| extend
+    NewFanout = DistinctDsts >= BaselinePeakFanout * FanoutMultiplier,
+    WideFanout = DistinctDsts >= WideFanoutFloor,
+    TIFlag = TIMatches > 0,
+    SensitiveFlag = SensitiveHits >= SensitiveHitsFloor,
+    SweepFlag = DistinctPorts >= PortSweepFloor,
+    VolumeFlag = TotalFailures >= HighVolumeFloor
+| extend RiskScore =
+    iff(NewFanout, W_NewFanout, 0)
+    + iff(WideFanout, W_WideFanout, 0)
+    + iff(TIFlag, W_TIMatch, 0)
+    + iff(SensitiveFlag, W_SensitivePorts, 0)
+    + iff(SweepFlag, W_PortSweep, 0)
+    + iff(VolumeFlag, W_HighVolume, 0)
+| where NewFanout and RiskScore >= FireThreshold
+| extend
+    Risk_1 = iff(NewFanout, strcat("New fan-out: ", DistinctDsts, " destinations against a baseline hourly peak of ", BaselinePeakFanout), ""),
+    Risk_2 = iff(WideFanout, strcat("Estate-wide spread: ", DistinctSubnets, " subnets touched"), ""),
+    Risk_3 = iff(TIFlag, strcat("Threat intel match: ", TIMatches, " failed sessions towards listed IPs"), ""),
+    Risk_4 = iff(SensitiveFlag, strcat("Lateral movement ports: ", SensitiveHits, " failures on ", tostring(SensitivePortsHit)), ""),
+    Risk_5 = iff(SweepFlag, strcat("Port sweep: ", DistinctPorts, " distinct ports"), ""),
+    Risk_6 = iff(VolumeFlag, strcat("High volume: ", TotalFailures, " failed sessions"), "")
+| extend RiskIndicators = trim(@"\s\|\s*$", strcat(
+    iff(isnotempty(Risk_1), strcat(Risk_1, " | "), ""),
+    iff(isnotempty(Risk_2), strcat(Risk_2, " | "), ""),
+    iff(isnotempty(Risk_3), strcat(Risk_3, " | "), ""),
+    iff(isnotempty(Risk_4), strcat(Risk_4, " | "), ""),
+    iff(isnotempty(Risk_5), strcat(Risk_5, " | "), ""),
+    iff(isnotempty(Risk_6), strcat(Risk_6, " | "), "")))
+| project StartTime, EndTime, SrcIpAddr, SrcHostname, TotalFailures, DistinctDsts, DistinctPorts, DistinctSubnets, BaselinePeakFanout, BaselineActiveHours, SensitiveHits, SensitivePortsHit, TIMatches, TIMatchedDsts, SampleDsts, SamplePorts, Protocols, RiskScore, RiskIndicators
+| sort by RiskScore desc, EndTime desc

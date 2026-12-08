@@ -1,0 +1,200 @@
+// =====================================================================
+// Failed Logon Burst Against a Valid Account - Windows
+// =====================================================================
+// Description : Rebuild of the Microsoft rule Failed logon attempts by valid accounts within 10 mins. Keeps the
+//               account as the subject, as the original intends, and repairs the counting: 4625 failures are
+//               totalled per account across every source, host and substatus instead of fragmenting across them, so
+//               the threshold is reached by the account rather than by a narrow slice of its events. Only
+//               attack-shaped reasons (bad password, unknown user name, locked, disabled, unauthorised workstation
+//               or hours) feed the burst, while operational reasons (expired password or account, must-change, clock
+//               skew, service faults) are counted and reported as context but never trigger. Non-existent accounts
+//               (substatus 0xc0000064) remain excluded because a name that does not exist is not a valid account. On
+//               top of the burst the rule scores privileged targets, distributed origins, external sources, lockout
+//               pressure, multiple destination hosts and off-hours timing into RiskScore, gated at FireThreshold,
+//               with the firing reasons written to RiskIndicators.
+// Type        : Detection
+//
+// Tables      : SecurityEvent, WindowsEvent, IdentityInfo
+// Connectors  : Security Events via AMA or Windows Security Events (SecurityEvent / WindowsEvent); Microsoft
+//               Sentinel UEBA (IdentityInfo)
+// License     : Microsoft Sentinel with Windows security event collection. UEBA is enrichment only; without it the
+//               admin-targeted signal stays silent and every other signal still reads the event data
+//
+// Tuning      : - Query period must stay at P14D; the 14 day identity lookup only resolves if the rule looks back
+//                 that far. The API requires a frequency of at least 1 hour once the period reaches 2 days, so the
+//                 rule runs hourly and DetectionWindow holds the burst to the last hour so nothing is double counted.
+//               - DetectionWindow - keep equal to the run frequency; the burst window.
+//               - AttackFailFloor - attack-class failures against one account that make it a burst; raise in large
+//                 domains with chatty legacy applications.
+//               - LowActivityFloor - attack-class failures that earn an account a scored row at all; combinations
+//                 such as a privileged target with an external source can fire below the full burst.
+//               - MultiSourceFloor - distinct origins before the account counts as distributed; three, not two,
+//                 because two origins is what a phone and a laptop look like after a password change.
+//               - BusinessStart / BusinessEnd - local working hours; TimeGenerated is UTC, shift to your tenant.
+//               - SensitiveRoles - align with the groups that matter in your directory, including on-premises Domain
+//                 Admins and Account Operators.
+//
+// Known FPs   : - A cached credential retrying after a password change - bad password reasons from one or two
+//                 devices; below MultiSourceFloor it needs the full burst to fire and the indicators name the shape
+//                 instantly.
+//               - A service account with an expired secret - operational reasons dominate, the attack failure count
+//                 stays low and the row never reaches scoring.
+//               - A scheduled task holding a stale secret - bad password class from one source and one host with
+//                 batch logon type; fix the configuration or exclude the Sam name.
+//
+// Author      : Bartosz Wysocki | https://www.itprofessor.cloud
+// Version     : 1.0 | 2026-07-18
+// =====================================================================
+let DetectionWindow = 1h;         // the burst window; keep equal to the run frequency
+let IdentityLookback = 14d;       // full UEBA sync cycle, for roles held by the targeted account
+let AttackFailFloor = 20;         // attack-class failures against one account that make it a burst
+let LowActivityFloor = 10;        // attack-class failures that earn an account a scored row
+let MultiSourceFloor = 3;         // distinct origins before the account counts as distributed
+let BusinessStart = 7;
+let BusinessEnd = 19;
+let FireThreshold = 3;
+// Scoring weights - the burst fires alone; everything else stacks for triage
+let W_AttackBurst = 3;            // attack-class failures at or above AttackFailFloor
+let W_AdminTargeted = 2;          // the targeted account holds a sensitive role
+let W_MultiSource = 2;            // MultiSourceFloor or more distinct origins; distributed guessing
+let W_ExternalSource = 2;         // at least one public origin; internet-facing pressure
+let W_LockoutReasons = 1;         // locked or disabled reasons present; pressure past a lockout
+let W_MultiHost = 1;              // the account was tried on more than one computer
+let W_OffHours = 1;               // activity outside working hours
+// Substatus codes that mean an authentication attack rather than an operational hiccup.
+// 0xc0000064 (account does not exist) is excluded upstream, as the original excludes it:
+// a name that does not exist is not a valid account, and its failures belong to an
+// enumeration detection, not this one
+let AttackSubStatus = dynamic([
+"0xc000006a",   // bad password
+"0xc000006d",   // bad user name or password
+"0xc000006e",   // unknown user name or bad password
+"0xc0000070",   // unauthorised workstation
+"0xc000006f",   // logon outside authorised hours
+"0xc0000234",   // account locked
+"0xc0000072",   // account disabled
+"0xc000015b",   // logon type not granted
+"0xc0000413"    // blocked by authentication firewall
+]);
+let OperationalSubStatus = dynamic([
+"0xc0000071",   // expired password
+"0xc0000193",   // expired account
+"0xc0000224",   // must change password at next logon
+"0xc000005e",   // no logon servers available
+"0xc0000133",   // clock skew between DC and client
+"0xc0000192",   // Netlogon service not started
+"0xc000018c",   // trust relationship failed
+"0xc00000dc",   // Sam server in the wrong state
+"0xc00002ee",   // an error occurred during logon
+"0xc0000225"    // a Windows bug, per Microsoft, and not a risk
+]);
+let LockoutSubStatus = dynamic(["0xc0000234", "0xc0000072"]);
+let SensitiveRoles = dynamic([
+"Global Administrator", "Privileged Role Administrator", "Privileged Authentication Administrator",
+"Security Administrator", "User Administrator", "Domain Admins", "Enterprise Admins",
+"Exchange Administrator", "SharePoint Administrator", "Intune Administrator", "Account Operators"
+]);
+// Normalised 4625 events from both collectors, one shape. LogonType is cast to int on both
+// sides; leave int against string across the fuzzy union and the column splits into
+// LogonType_int and LogonType_string, and later references fail to resolve
+let FailedLogons = materialize(union isfuzzy=true
+    (SecurityEvent
+        | where TimeGenerated > ago(DetectionWindow)
+        | where EventID == 4625 and AccountType =~ "User"
+        | where SubStatus !~ "0xc0000064" and TargetAccount !in ("\\", "-\\-")
+        | project TimeGenerated, TargetAccount, TargetUserName, TargetDomainName, Computer,
+                  SubStatus = tolower(SubStatus), IpAddress, WorkstationName,
+                  LogonType = toint(LogonType)),
+    (WindowsEvent
+        | where TimeGenerated > ago(DetectionWindow)
+        | where EventID == 4625 and not(EventData has "0xc0000064")
+        | extend TargetUserSid = tostring(EventData.TargetUserSid)
+        | extend AccountType = case(tostring(EventData.TargetUserName) endswith "$" or TargetUserSid in ("S-1-5-18", "S-1-5-19", "S-1-5-20"), "Machine", isempty(TargetUserSid), "", "User")
+        | where AccountType =~ "User"
+        | extend TargetUserName = tostring(EventData.TargetUserName)
+        | extend TargetDomainName = tostring(EventData.TargetDomainName)
+        | extend TargetAccount = strcat(TargetDomainName, "\\", TargetUserName)
+        | where TargetAccount !in ("\\", "-\\-")
+        | project TimeGenerated, TargetAccount, TargetUserName, TargetDomainName, Computer,
+                  SubStatus = tolower(tostring(EventData.SubStatus)),
+                  IpAddress = tostring(EventData.IpAddress),
+                  WorkstationName = tostring(EventData.WorkstationName),
+                  LogonType = toint(EventData.LogonType))
+    | extend SourceIp = iff(isnotempty(IpAddress) and IpAddress !in ("-", "::1", "127.0.0.1"), IpAddress, "")
+    | extend Source = iff(isnotempty(SourceIp), SourceIp, strcat("host:", tolower(WorkstationName)))
+    | where isnotempty(Source) and Source != "host:"
+    | extend IsAttackFail = SubStatus in (AttackSubStatus)
+    | extend IsOperationalFail = SubStatus in (OperationalSubStatus)
+    | extend IsLockout = SubStatus in (LockoutSubStatus)
+    | extend IsExternalIp = isnotempty(SourceIp) and not(ipv4_is_private(SourceIp))
+    | extend HourOfDay = datetime_part("Hour", TimeGenerated)
+    | extend OffHoursEvent = HourOfDay < BusinessStart or HourOfDay >= BusinessEnd or dayofweek(TimeGenerated) in (0d, 6d)
+);
+// Roles held by each account, from UEBA. Absent UEBA the lookup returns nothing and the
+// admin signal stays silent; every other signal reads the event data
+let IdentityContext = IdentityInfo
+    | where TimeGenerated > ago(IdentityLookback)
+    | summarize arg_max(TimeGenerated, AssignedRoles) by AccountKey = tolower(AccountName);
+// One row per targeted account, scored on the shape of the failures against it
+FailedLogons
+| summarize
+    StartTime = min(TimeGenerated),
+    EndTime = max(TimeGenerated),
+    TotalFailures = count(),
+    AttackFailures = countif(IsAttackFail),
+    OperationalFails = countif(IsOperationalFail),
+    LockoutFailures = countif(IsLockout),
+    DistinctSources = dcount(Source),
+    DistinctHosts = dcount(Computer),
+    SourceList = make_set(Source, 15),
+    TargetHosts = make_set(Computer, 15),
+    SubStatuses = make_set(SubStatus, 15),
+    LogonTypes = make_set(LogonType, 10),
+    ExternalCount = countif(IsExternalIp),
+    SampleIp = take_anyif(SourceIp, isnotempty(SourceIp)),
+    SampleHost = take_any(Computer),
+    OffHoursCount = countif(OffHoursEvent)
+  by TargetAccount, TargetUserName, TargetDomainName
+| where AttackFailures >= LowActivityFloor
+| extend AccountKey = tolower(TargetUserName)
+| lookup kind=leftouter IdentityContext on AccountKey
+| extend HeldRoles = tostring(AssignedRoles)
+| extend sBurst = AttackFailures >= AttackFailFloor
+| extend sAdminTargeted = HeldRoles has_any (SensitiveRoles)
+| extend sMultiSource = DistinctSources >= MultiSourceFloor
+| extend sExternal = ExternalCount > 0
+| extend sLockout = LockoutFailures > 0
+| extend sMultiHost = DistinctHosts > 1
+| extend sOffHours = OffHoursCount > 0
+| extend RiskScore =
+      iff(sBurst, W_AttackBurst, 0)
+    + iff(sAdminTargeted, W_AdminTargeted, 0)
+    + iff(sMultiSource, W_MultiSource, 0)
+    + iff(sExternal, W_ExternalSource, 0)
+    + iff(sLockout, W_LockoutReasons, 0)
+    + iff(sMultiHost, W_MultiHost, 0)
+    + iff(sOffHours, W_OffHours, 0)
+| where RiskScore >= FireThreshold
+| extend Risk_1 = iff(sBurst, "AttackFailureBurst", "")
+| extend Risk_2 = iff(sAdminTargeted, "AdminAccountTargeted", "")
+| extend Risk_3 = iff(sMultiSource, "MultipleSources", "")
+| extend Risk_4 = iff(sExternal, "ExternalSource", "")
+| extend Risk_5 = iff(sLockout, "LockoutReasons", "")
+| extend Risk_6 = iff(sMultiHost, "MultipleHosts", "")
+| extend Risk_7 = iff(sOffHours, "OffHoursActivity", "")
+| extend RiskIndicators = trim(@"\s\|\s*$", strcat(
+    iff(isnotempty(Risk_1), strcat(Risk_1, " | "), ""),
+    iff(isnotempty(Risk_2), strcat(Risk_2, " | "), ""),
+    iff(isnotempty(Risk_3), strcat(Risk_3, " | "), ""),
+    iff(isnotempty(Risk_4), strcat(Risk_4, " | "), ""),
+    iff(isnotempty(Risk_5), strcat(Risk_5, " | "), ""),
+    iff(isnotempty(Risk_6), strcat(Risk_6, " | "), ""),
+    iff(isnotempty(Risk_7), strcat(Risk_7, " | "), "")
+))
+| project
+    StartTime, EndTime, RiskScore, RiskIndicators,
+    TargetAccount, TargetUserName, TargetDomainName, HeldRoles,
+    TotalFailures, AttackFailures, OperationalFails, LockoutFailures,
+    DistinctSources, DistinctHosts, SourceList, SampleIp, SampleHost,
+    TargetHosts, SubStatuses, LogonTypes, OffHoursCount
+| sort by RiskScore desc, AttackFailures desc

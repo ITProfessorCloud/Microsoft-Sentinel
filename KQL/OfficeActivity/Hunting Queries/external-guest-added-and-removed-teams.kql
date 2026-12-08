@@ -1,0 +1,288 @@
+// =====================================================================
+// External Guest Added And Removed From Teams With Evidence Of Access
+// =====================================================================
+// Description : Detects an external guest added to a Microsoft Teams team and removed from that same team within two
+//               hours, then scores the pair on what the guest actually did while inside. The add and remove pair is
+//               only the trigger; the alert is gated on evidence of access, and an established supplier relationship
+//               subtracts from the score.
+// Type        : Detection
+//
+// Tables      : OfficeActivity, SigninLogs, AuditLogs, IdentityInfo
+// Connectors  : Microsoft 365 (Teams plus SharePoint and OneDrive workloads), Microsoft Entra ID (SigninLogs,
+//               AuditLogs), UEBA for IdentityInfo
+// License     : Microsoft 365 E3 with unified audit logging. Entra ID P2 adds the actor risk signal; without P2
+//               RiskLevelDuringSignIn is hidden and that signal stays silent. SCORING (additive, fires at 45): Guest
+//               downloaded, synced or copied content while inside = 65 (clears the gate through full exculpation)
+//               Guest opened content but took no copy = 20 Guest signed in interactively inside the membership
+//               window = 15 Invitation or redemption observed within 14 days = 20 Same guest added and removed
+//               across more than one team = 20 Adding account ran the same pattern on 2 or more other guests in 7
+//               days = 25 Adding account had a medium or high risk sign in in 14 days = 25 Established supplier: 3
+//               or more guests already carry the home domain = MINUS 20
+//
+// Tuning      : - Query period must be P14D. The 14d onboarding, partner domain and actor risk lookups return
+//                 nothing if the rule does not look back that far. The query period is not the detection window.
+//               - Frequency must be PT1H and DetectionWindow must match it. The seed is bounded on ingestion_time()
+//                 within the run interval and on event time across DetectionWindow + IngestionLag + MaxResidency, so a
+//                 removal fires exactly once whether it arrives on time or hours late.
+//               - IngestionLag (4h): set to the real OfficeActivity delay in your tenant. It widens what the seed
+//                 can see, never what may fire.
+//               - GovernanceAccounts: add lower case UPNs of guest lifecycle service accounts before enabling.
+//               - MaxResidency (2h): longest add to remove gap that still counts.
+//               - PartnerFloor (3): guests sharing a home domain before the supplier relationship counts as
+//                 established.
+//               - AdderLookback (7d): repeat pattern scan, the most expensive lookup in the query.
+//               - TeamGuid falls back to TeamName where the tenant does not populate it.
+//
+// Known FPs   : - Wrong contact chosen in the member picker and removed within minutes. No sign in, no file
+//                 activity, scores 0 or below, suppressed by the gate rather than an exclusion list.
+//               - Access review or entitlement management expiry batches. Add the service account to
+//                 GovernanceAccounts.
+//               - External board member or auditor added for a meeting and removed afterwards. Reading without
+//                 downloading scores 35 and the established supplier weight takes it to 15.
+//               - IT staff testing guest access in a sandbox team. Repeats score 25 alone, below the gate.
+//               - Non-interactive token refresh is excluded by design; it continues after removal and proves
+//                 nothing.
+//
+// Author      : Bartosz Wysocki | https://www.itprofessor.cloud
+// Version     : 1.0 | 2026-08-12
+// =====================================================================
+let DetectionWindow  = 1h;
+// Real ingestion delay of the seed table; widens sight, not firing
+let IngestionLag     = 4h;
+let MaxResidency     = 2h;   // longest add to remove gap that still counts
+let HistoryLookback  = 14d;  // onboarding, actor risk and partner domain lookups
+let AdderLookback    = 7d;   // repeat pattern scan, the most expensive lookup
+let IdentityLookback = 14d;  // IdentityInfo snapshot window
+let RepeatThreshold  = 2;    // prior guests this actor both added and removed before it is a pattern
+let PartnerFloor     = 3;    // other guests on the same home domain before the relationship is established
+// Event time reach of the seed, wide enough to pair a removal with its add
+let SeedEventWindow  = DetectionWindow + IngestionLag + MaxResidency;
+// ---------------------------------------------------------------------
+// Scoring, additive, gated at FireThreshold
+// ---------------------------------------------------------------------
+let W_GuestDownload      = 65;  // guest took a copy of team content, clears the gate through full exculpation
+let W_GuestFileAccess    = 20;  // guest opened content but took no copy
+let W_GuestSignedIn      = 15;  // successful interactive guest sign in inside the membership window
+let W_GuestRecent        = 20;  // invitation or redemption observed inside the history window
+let W_MultiTeam          = 20;  // same guest added and removed across more than one team
+let W_RepeatAdder        = 25;  // this actor has run the same add and remove pattern before
+let W_AdderRisk          = 25;  // adding account had a medium or high risk sign in, needs Entra ID P2
+let W_EstablishedPartner = -20; // exculpatory cap: home domain already supplies several guests
+let FireThreshold        = 45;
+// ---------------------------------------------------------------------
+// Lists
+// ---------------------------------------------------------------------
+let GovernanceAccounts = dynamic([]);  // guest lifecycle service accounts, lower case
+let DownloadOps = dynamic(["FileDownloaded", "FileSyncDownloadedFull", "FileSyncDownloadedPartial", "FileCopied"]);
+let ReadOps = dynamic(["FileAccessed", "FileAccessedExtended", "FilePreviewed", "ListItemViewed", "PageViewed"]);
+// ---------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------
+// chris_northwind.com#EXT#@contoso.onmicrosoft.com becomes chris@northwind.com.
+// contains, never has: #EXT# is not a term, so has "#EXT#" is false on every value.
+let ToHomeUPN = (upn: string) {
+    let stub = tostring(split(upn, "#EXT#", 0)[0]);
+    let domain = extract(@"_([^_]+)$", 1, stub);
+    tolower(iff(upn contains "#EXT#" and isnotempty(domain),
+                strcat(substring(stub, 0, strlen(stub) - strlen(domain) - 1), "@", domain),
+                upn))
+};
+// One row per external member per Teams membership event.
+let ExternalMemberOps = (op: string, eventWindow: timespan) {
+    OfficeActivity
+    | extend IngestedAt = ingestion_time()
+    | where TimeGenerated >= ago(eventWindow)
+    | where OfficeWorkload == "MicrosoftTeams"
+    | where Operation == op
+    | where Members contains "#EXT#"
+    | mv-apply M = todynamic(Members) on (
+        where tostring(M.UPN) contains "#EXT#"
+        | project GuestUPN = tolower(tostring(M.UPN))
+      )
+    | project TimeGenerated, IngestedAt, GuestUPN, TeamName,
+              TeamKey = tolower(iff(isnotempty(TeamGuid), TeamGuid, TeamName)),
+              Actor = tolower(UserId), ActorIP = ClientIP
+};
+// ---------------------------------------------------------------------
+// Seed: removals ingested in this run interval, paired to their own add
+// ---------------------------------------------------------------------
+let Removals =
+    ExternalMemberOps("MemberRemoved", SeedEventWindow)
+    | where IngestedAt >= ago(DetectionWindow)
+    | project TimeRemoved = TimeGenerated, GuestUPN, TeamKey, TeamName, RemovedBy = Actor;
+let Additions =
+    ExternalMemberOps("MemberAdded", SeedEventWindow)
+    | project TimeAdded = TimeGenerated, GuestUPN, TeamKey, AddedBy = Actor, AddedByIP = ActorIP;
+let Pairs =
+    Removals
+    | join kind=inner (Additions) on GuestUPN, TeamKey
+    | where TimeAdded < TimeRemoved and TimeRemoved - TimeAdded <= MaxResidency
+    | summarize arg_max(TimeAdded, TeamName, AddedBy, AddedByIP, RemovedBy) by GuestUPN, TeamKey, TimeRemoved
+    | where not(set_has_element(GovernanceAccounts, AddedBy))
+    | extend ResidencyMins = toint(datetime_diff("minute", TimeRemoved, TimeAdded));
+// One row per guest, so a multi team sweep lands as a single finding.
+let GuestSet = materialize(
+    Pairs
+    | summarize FirstAdded = min(TimeAdded), LastRemoved = max(TimeRemoved),
+                ResidencyMins = max(ResidencyMins), TeamCount = dcount(TeamKey),
+                TeamsAffected = strcat_array(make_set(TeamName, 10), ", "),
+                Adders = make_set(AddedBy, 5), Removers = make_set(RemovedBy, 5),
+                AddedByIP = take_any(AddedByIP)
+        by GuestUPN
+    | extend GuestHomeUPN = ToHomeUPN(GuestUPN),
+             AddedBy = tostring(Adders[0]), RemovedBy = tostring(Removers[0]),
+             SameActor = iff(array_length(set_difference(Removers, Adders)) == 0, "Yes", "No")
+    | extend GuestHomeDomain = tostring(split(GuestHomeUPN, "@", 1)[0])
+);
+// ---------------------------------------------------------------------
+// Lookups, all attached to the seed so they decorate rows, never add them
+// ---------------------------------------------------------------------
+// What the guest touched in SharePoint or OneDrive between add and removal.
+let GuestFileOps =
+    OfficeActivity
+    | where TimeGenerated >= ago(SeedEventWindow)
+    | where OfficeWorkload in ("SharePoint", "OneDrive")
+    | extend GuestUPN = tolower(UserId)
+    | where GuestUPN in ((GuestSet | project GuestUPN))
+    | project TimeGenerated, GuestUPN, Operation, SourceFileName, Site_Url
+    | join kind=inner (GuestSet | project GuestUPN, FirstAdded, LastRemoved) on GuestUPN
+    | where TimeGenerated between (FirstAdded .. LastRemoved)
+    | summarize Downloads = countif(set_has_element(DownloadOps, Operation)),
+                Reads = countif(set_has_element(ReadOps, Operation)),
+                SitesTouched = dcount(Site_Url),
+                TopFiles = strcat_array(make_set(SourceFileName, 8), ", ")
+        by GuestUPN;
+// Interactive guest sign ins inside the membership window. Non-interactive token
+// refresh is deliberately out of scope: it continues after removal and proves nothing.
+let GuestSignIns =
+    SigninLogs
+    | where TimeGenerated >= ago(SeedEventWindow)
+    | where ResultType == 0
+    | extend GuestUPN = tolower(UserPrincipalName)
+    | where GuestUPN in ((GuestSet | project GuestUPN))
+    | project TimeGenerated, GuestUPN, IPAddress, AuthenticationRequirement,
+              GeoCity = tostring(LocationDetails.city),
+              GeoCountry = tostring(LocationDetails.countryOrRegion)
+    | join kind=inner (GuestSet | project GuestUPN, FirstAdded, LastRemoved) on GuestUPN
+    | where TimeGenerated between (FirstAdded .. LastRemoved)
+    | summarize SignInCount = count(),
+                arg_max(TimeGenerated, IPAddress, AuthenticationRequirement, GeoCity, GeoCountry) by GuestUPN
+    | project GuestUPN, SignInCount, GuestSignInIP = IPAddress,
+              GuestSignInGeo = strcat(GeoCity, ", ", GeoCountry),
+              GuestMFA = iff(AuthenticationRequirement =~ "multiFactorAuthentication", "Yes", "No");
+// Invitation or redemption observed in the window. Both sides normalise to the home
+// UPN, because the invite carries the real address and the redemption the mangled one.
+let GuestOnboarding =
+    AuditLogs
+    | where TimeGenerated >= ago(HistoryLookback)
+    | where OperationName in ("Invite external user", "Redeem external user invite", "Add user")
+    | mv-apply TR = todynamic(TargetResources) on (
+        where tostring(TR.type) =~ "User" and isnotempty(tostring(TR.userPrincipalName))
+        | project TargetUPN = tolower(tostring(TR.userPrincipalName))
+      )
+    | extend GuestHomeUPN = ToHomeUPN(TargetUPN)
+    | where GuestHomeUPN in ((GuestSet | project GuestHomeUPN))
+    | summarize GuestSeenFrom = min(TimeGenerated) by GuestHomeUPN;
+// Established supplier: other guests already carrying the same home domain.
+let PartnerDomains =
+    IdentityInfo
+    | where TimeGenerated >= ago(IdentityLookback)
+    | where AccountUPN contains "#EXT#"
+    | summarize by AccountUPN = tolower(AccountUPN)
+    | extend GuestHomeDomain = tostring(split(ToHomeUPN(AccountUPN), "@", 1)[0])
+    | where GuestHomeDomain in ((GuestSet | project GuestHomeDomain))
+    | summarize PartnerGuests = dcount(AccountUPN) by GuestHomeDomain;
+// Repeat pattern by the adding account. The window stops short of the detection
+// window so the event being scored cannot baseline itself.
+let AdderHistory =
+    OfficeActivity
+    | where TimeGenerated between (ago(AdderLookback) .. ago(DetectionWindow))
+    | where OfficeWorkload == "MicrosoftTeams"
+    | where Operation in ("MemberAdded", "MemberRemoved")
+    | where Members contains "#EXT#"
+    | extend Actor = tolower(UserId)
+    | where Actor in ((GuestSet | project AddedBy))
+    | mv-apply M = todynamic(Members) on (
+        where tostring(M.UPN) contains "#EXT#"
+        | project PastGuest = tolower(tostring(M.UPN))
+      )
+    | summarize Adds = countif(Operation == "MemberAdded"), Removes = countif(Operation == "MemberRemoved")
+        by Actor, PastGuest
+    | where Adds > 0 and Removes > 0
+    | summarize PriorPairs = dcount(PastGuest) by AddedBy = Actor;
+// Standing directory context for the internal actor.
+let ActorIdentity =
+    IdentityInfo
+    | where TimeGenerated >= ago(IdentityLookback)
+    | extend AddedBy = tolower(AccountUPN)
+    | where AddedBy in ((GuestSet | project AddedBy))
+    | summarize arg_max(TimeGenerated, Department, JobTitle, Manager, AssignedRoles, IsAccountEnabled) by AddedBy
+    | project AddedBy, AddedByDept = Department, AddedByTitle = JobTitle,
+              AddedByManager = tostring(Manager),
+              AddedByRoles = strcat_array(todynamic(AssignedRoles), ", "),
+              AddedByEnabled = tostring(IsAccountEnabled);
+// Actor risk. Without Entra ID P2 the value is hidden and this stays silent.
+let ActorRisk =
+    SigninLogs
+    | where TimeGenerated >= ago(HistoryLookback)
+    | where RiskLevelDuringSignIn in ("high", "medium")
+    | extend AddedBy = tolower(UserPrincipalName)
+    | where AddedBy in ((GuestSet | project AddedBy))
+    | summarize RiskSignIns = count(),
+                AddedByRisk = strcat_array(make_set(RiskLevelDuringSignIn, 2), ", ") by AddedBy;
+// ---------------------------------------------------------------------
+// Score and output
+// ---------------------------------------------------------------------
+GuestSet
+| join kind=leftouter (GuestFileOps) on GuestUPN
+| join kind=leftouter (GuestSignIns) on GuestUPN
+| join kind=leftouter (GuestOnboarding) on GuestHomeUPN
+| join kind=leftouter (PartnerDomains) on GuestHomeDomain
+| join kind=leftouter (AdderHistory) on AddedBy
+| join kind=leftouter (ActorIdentity) on AddedBy
+| join kind=leftouter (ActorRisk) on AddedBy
+| extend Downloads = coalesce(Downloads, 0), Reads = coalesce(Reads, 0),
+         SitesTouched = coalesce(SitesTouched, 0), SignInCount = coalesce(SignInCount, 0),
+         PriorPairs = coalesce(PriorPairs, 0), PartnerGuests = coalesce(PartnerGuests, 0),
+         GuestSeenDays = iff(isnotnull(GuestSeenFrom), toint(datetime_diff("day", now(), GuestSeenFrom)), int(null))
+| extend
+    Risk_1 = iff(Downloads > 0, strcat("Guest downloaded or synced ", Downloads, " items across ", SitesTouched, " sites while inside the team"), ""),
+    Risk_2 = iff(Downloads == 0 and Reads > 0, strcat("Guest opened ", Reads, " items but took no copy"), ""),
+    Risk_3 = iff(SignInCount > 0, strcat("Guest signed in interactively during the membership window from ", GuestSignInGeo), ""),
+    Risk_4 = iff(isnotnull(GuestSeenFrom), strcat("Guest invitation or redemption observed ", GuestSeenDays, " days ago"), ""),
+    Risk_5 = iff(TeamCount > 1, strcat("Same guest added and removed across ", TeamCount, " teams"), ""),
+    Risk_6 = iff(PriorPairs >= RepeatThreshold, strcat(AddedBy, " added and removed ", PriorPairs, " other external accounts in the last 7 days"), ""),
+    Risk_7 = iff(isnotempty(AddedByRisk), strcat("Adding account had ", RiskSignIns, " sign ins rated ", AddedByRisk), ""),
+    Risk_8 = iff(PartnerGuests >= PartnerFloor, strcat("Established supplier: ", PartnerGuests, " guests already carry the domain ", GuestHomeDomain), "")
+| extend RiskScore = iff(isnotempty(Risk_1), W_GuestDownload, 0)
+                   + iff(isnotempty(Risk_2), W_GuestFileAccess, 0)
+                   + iff(isnotempty(Risk_3), W_GuestSignedIn, 0)
+                   + iff(isnotempty(Risk_4), W_GuestRecent, 0)
+                   + iff(isnotempty(Risk_5), W_MultiTeam, 0)
+                   + iff(isnotempty(Risk_6), W_RepeatAdder, 0)
+                   + iff(isnotempty(Risk_7), W_AdderRisk, 0)
+                   + iff(isnotempty(Risk_8), W_EstablishedPartner, 0)
+| where RiskScore >= FireThreshold
+| extend RiskIndicators = trim(@"\s\|\s*$", strcat(
+      iff(isnotempty(Risk_1), strcat(Risk_1, " | "), ""),
+      iff(isnotempty(Risk_2), strcat(Risk_2, " | "), ""),
+      iff(isnotempty(Risk_3), strcat(Risk_3, " | "), ""),
+      iff(isnotempty(Risk_4), strcat(Risk_4, " | "), ""),
+      iff(isnotempty(Risk_5), strcat(Risk_5, " | "), ""),
+      iff(isnotempty(Risk_6), strcat(Risk_6, " | "), ""),
+      iff(isnotempty(Risk_7), strcat(Risk_7, " | "), ""),
+      iff(isnotempty(Risk_8), strcat(Risk_8, " | "), "")
+  ))
+| extend GuestAccountName = tostring(split(GuestUPN, "@", 0)[0]),
+         GuestUPNSuffix   = tostring(split(GuestUPN, "@", 1)[0]),
+         GuestHomeName    = tostring(split(GuestHomeUPN, "@", 0)[0]),
+         AddedByName      = tostring(split(AddedBy, "@", 0)[0]),
+         AddedBySuffix    = tostring(split(AddedBy, "@", 1)[0])
+| project TimeGenerated = LastRemoved, StartTime = FirstAdded, EndTime = LastRemoved,
+          RiskScore, RiskIndicators, GuestUPN, GuestHomeUPN, GuestHomeDomain, GuestSeenDays,
+          PartnerGuests, TeamsAffected, TeamCount, ResidencyMins, AddedBy, RemovedBy, SameActor,
+          AddedByDept, AddedByTitle, AddedByManager, AddedByRoles, AddedByEnabled, AddedByRisk,
+          PriorPairs, FilesDownloaded = Downloads, FilesAccessed = Reads, TopFiles, SitesTouched,
+          GuestSignInIP, GuestSignInGeo, GuestMFA, AddedByIP,
+          GuestAccountName, GuestUPNSuffix, GuestHomeName, AddedByName, AddedBySuffix
+| sort by RiskScore desc, EndTime desc

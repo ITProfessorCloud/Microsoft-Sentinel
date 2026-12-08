@@ -1,0 +1,224 @@
+// =====================================================================
+// Application Authentication Surface Tampering
+// =====================================================================
+// Description : Detects tampering with the authentication surface of Entra applications: redirect URI additions
+//               outside trusted domains, wildcard redirect URIs, logout URL removal, Application ID URI changes and
+//               Application Proxy URL repoints. Weighted risk scoring keeps developer localhost entries, allowlisted
+//               automation and routine changes below the alert gate. Replaces three content hub rules (Changes to
+//               Application Logout URL, Application Redirect URL Update, Application ID URI Changed) with one scored
+//               detection.
+// Type        : Detection
+//
+// Tables      : AuditLogs, IdentityInfo
+// Connectors  : Microsoft Entra ID (AuditLogs); UEBA for IdentityInfo
+// License     : Entra ID P1 for AuditLogs export; UEBA enabled for IdentityInfo, the role signal stays silent
+//               without it
+//
+// Tuning      : - Query period must be P14D - the 14d dormancy and identity lookups only resolve if the rule looks
+//                 back that far.
+//               - TrustedDomains: populate with organisation-owned redirect domains before enabling, otherwise every
+//                 legitimate redirect scores as untrusted.
+//               - TrustedAutomation: service principal ids of CI/CD pipelines allowed to modify app registrations.
+//               - DetectionWindow must equal the rule frequency (PT1H) so each change is scored exactly once.
+//               - FireThreshold: raise to 9 to require a serious signal or a three-signal stack.
+//
+// Known FPs   : - Developers adding localhost redirects - localhost and 127.0.0.1 are exempt from redirect signals.
+//               - Deployment pipelines updating redirect URIs - allowlist the service principal in
+//                 TrustedAutomation.
+//               - New SaaS integrations added by admins - a single untrusted redirect scores 5 and stays below the
+//                 gate of 8.
+//
+// Author      : Bartosz Wysocki | https://www.itprofessor.cloud
+// Version     : 1.3 | 2026-12-08 (1.1: logout URL detection fixed, AppAddress AddressType 4; 1.2: Application Proxy URL repoint signal; 1.3: App ID URI first-set and new-app dormancy false positives removed)
+// =====================================================================
+let DetectionWindow = 1h;                       // must equal the rule frequency so each change is scored exactly once
+let HistoryLookback = 14d;                      // how far back the app dormancy baseline reaches
+let IdentityLookback = 14d;                     // window for the freshest IdentityInfo snapshot
+let TrustedDomains = dynamic(["yourcompany.com", "yourcompany.onmicrosoft.com"]); // organisation-owned redirect domains, populate before enabling
+let TrustedAutomation = dynamic([]);            // service principal ids permitted to modify app registrations (CI/CD)
+let AppAdminRoles = dynamic(["Global Administrator", "Application Administrator", "Cloud Application Administrator"]); // roles expected to manage applications
+// --- Scoring: serious signals clear FireThreshold alone, soft signals only stack ---
+let W_WildcardRedirect = 9;                     // wildcard inside an added redirect URI
+let W_UntrustedRedirect = 5;                    // redirect added outside TrustedDomains
+let W_InsecureRedirect = 3;                     // plain http redirect, localhost exempt
+let W_LogoutRemoved = 5;                        // logout URL blanked or removed
+let W_AppIdUriChanged = 4;                      // existing Application ID URI changed, or a non-default URI set
+let W_AppProxyRepointed = 5;                    // Application Proxy internal or external URL changed from an existing value
+let W_DormantApp = 3;                           // app existed before the window but had no configuration changes in it
+let W_NonAdminActor = 3;                        // initiator holds no application admin role (owner path)
+let W_AppInitiated = 3;                         // change made by a service principal outside TrustedAutomation
+let FireThreshold = 8;                          // minimum RiskScore required to alert
+// --- Successful application configuration changes across the full query period ---
+let BaseChanges = materialize(
+    AuditLogs
+    | where TimeGenerated > ago(HistoryLookback)
+    | where Category =~ "ApplicationManagement"
+    | where Result =~ "success"
+    | where OperationName in~ ("Update Application", "Update Service principal")
+    | mv-apply Target = TargetResources on (
+        where tostring(Target.type) in~ ("Application", "ServicePrincipal")
+        | project TargetAppName = tostring(Target.displayName),
+                  TargetObjectId = tostring(Target.id),
+                  ModProps = Target.modifiedProperties
+    )
+    | extend InitiatorUPN = tostring(InitiatedBy.user.userPrincipalName),
+             InitiatorId = tostring(InitiatedBy.user.id),
+             InitiatorIP = tostring(InitiatedBy.user.ipAddress),
+             InitiatorApp = tostring(InitiatedBy.app.displayName),
+             InitiatorSPId = tostring(InitiatedBy.app.servicePrincipalId),
+             UserAgent = extract(@'"User-Agent"[^}]*"value"\s*:\s*"([^"]+)"', 1, tostring(AdditionalDetails))
+);
+// --- Dormancy baseline: apps touched before the detection window; scores only when prior data exists ---
+let PriorTouchedApps = toscalar(
+    BaseChanges
+    | where TimeGenerated <= ago(DetectionWindow)
+    | summarize make_set(TargetObjectId, 100000)
+);
+// --- Apps and service principals created during the history window are new, not dormant ---
+let RecentlyCreatedApps = toscalar(
+    AuditLogs
+    | where TimeGenerated > ago(HistoryLookback)
+    | where Category =~ "ApplicationManagement"
+    | where Result =~ "success"
+    | where OperationName in~ ("Add application", "Add service principal")
+    | mv-apply Target = TargetResources on (
+        where tostring(Target.type) in~ ("Application", "ServicePrincipal")
+        | project CreatedObjectId = tostring(Target.id)
+    )
+    | summarize make_set(CreatedObjectId, 100000)
+);
+// --- URL and URI properties changed inside the detection window ---
+let WindowProps = materialize(
+    BaseChanges
+    | where TimeGenerated > ago(DetectionWindow)
+    | mv-apply Prop = ModProps on (
+        where tostring(Prop.displayName) in~ ("AppAddress", "LogoutUrl", "Logout Url", "AppIdentifierUri", "AppBackendUrl", "AppExternalUrl")
+        | project PropName = tostring(Prop.displayName),
+                  OldValue = tostring(Prop.oldValue),
+                  NewValue = tostring(Prop.newValue)
+    )
+);
+// --- AppAddress: diff old against new, classify added and removed entries by address type ---
+let AddressRows = materialize(
+    WindowProps
+    | where PropName =~ "AppAddress"
+    | extend AddedEntries = set_difference(todynamic(NewValue), todynamic(OldValue)),
+             RemovedEntries = set_difference(todynamic(OldValue), todynamic(NewValue))
+);
+let AddressDiff = union
+    (AddressRows | mv-expand Entry = AddedEntries | extend Direction = "Added"),
+    (AddressRows | mv-expand Entry = RemovedEntries | extend Direction = "Removed")
+    | extend Address = tostring(Entry.Address),
+             AddressKind = case(tostring(Entry.AddressType) == "0", "Redirect",   // redirect / reply URI
+                                tostring(Entry.AddressType) == "4", "Logout",     // front-channel logout URL
+                                "Other")
+    | where isnotempty(Address)
+    | summarize AddedRedirects = make_set_if(Address, Direction == "Added" and AddressKind == "Redirect"),
+                RemovedRedirects = make_set_if(Address, Direction == "Removed" and AddressKind == "Redirect"),
+                AddedLogoutUrls = make_set_if(Address, Direction == "Added" and AddressKind == "Logout"),
+                RemovedLogoutUrls = make_set_if(Address, Direction == "Removed" and AddressKind == "Logout")
+            by CorrelationId, TargetObjectId;
+// --- LogoutUrl, AppIdentifierUri and Application Proxy URLs recorded as flat properties ---
+let SimpleChanges = WindowProps
+| where PropName !~ "AppAddress"
+| summarize OldLogoutUrl = trim(@'[\[\]"\s]+', maxif(OldValue, PropName has "Logout")),
+            NewLogoutUrl = trim(@'[\[\]"\s]+', maxif(NewValue, PropName has "Logout")),
+            OldAppIdUri = trim(@'[\[\]"\s]+', maxif(OldValue, PropName =~ "AppIdentifierUri")),
+            NewAppIdUri = trim(@'[\[\]"\s]+', maxif(NewValue, PropName =~ "AppIdentifierUri")),
+            OldBackendUrl = trim(@'[\[\]"\s]+', maxif(OldValue, PropName =~ "AppBackendUrl")),
+            NewBackendUrl = trim(@'[\[\]"\s]+', maxif(NewValue, PropName =~ "AppBackendUrl")),
+            OldExternalUrl = trim(@'[\[\]"\s]+', maxif(OldValue, PropName =~ "AppExternalUrl")),
+            NewExternalUrl = trim(@'[\[\]"\s]+', maxif(NewValue, PropName =~ "AppExternalUrl"))
+        by CorrelationId, TargetObjectId;
+// --- One row per change operation with initiator metadata ---
+let ChangeMeta = WindowProps
+| summarize EndTime = max(TimeGenerated),
+            take_any(TargetAppName, InitiatorUPN, InitiatorId, InitiatorIP, InitiatorApp, InitiatorSPId, UserAgent, OperationName)
+        by CorrelationId, TargetObjectId;
+// --- Latest identity snapshot for the initiating user ---
+let ActorIdentity = IdentityInfo
+| where TimeGenerated > ago(IdentityLookback)
+| where isnotempty(AccountUPN)
+| summarize arg_max(TimeGenerated, JobTitle, Department, AssignedRoles) by AccountUPN
+| project ActorUPNKey = tolower(AccountUPN), ActorJobTitle = JobTitle, ActorDepartment = Department, ActorRoles = AssignedRoles, IdentityFound = true;
+ChangeMeta
+| join kind=leftouter AddressDiff on CorrelationId, TargetObjectId
+| join kind=leftouter SimpleChanges on CorrelationId, TargetObjectId
+| extend ActorUPNKey = tolower(InitiatorUPN)
+| join kind=leftouter ActorIdentity on ActorUPNKey
+| extend AddedRedirects = coalesce(AddedRedirects, dynamic([])),
+         RemovedRedirects = coalesce(RemovedRedirects, dynamic([])),
+         AddedLogoutUrls = coalesce(AddedLogoutUrls, dynamic([])),
+         RemovedLogoutUrls = coalesce(RemovedLogoutUrls, dynamic([])),
+         OldLogoutUrl = coalesce(OldLogoutUrl, ""),
+         NewLogoutUrl = coalesce(NewLogoutUrl, ""),
+         OldAppIdUri = coalesce(OldAppIdUri, ""),
+         NewAppIdUri = coalesce(NewAppIdUri, ""),
+         OldBackendUrl = coalesce(OldBackendUrl, ""),
+         NewBackendUrl = coalesce(NewBackendUrl, ""),
+         OldExternalUrl = coalesce(OldExternalUrl, ""),
+         NewExternalUrl = coalesce(NewExternalUrl, "")
+// --- Logout URLs held in AppAddress fill the Old/New columns when no flat LogoutUrl property was logged ---
+| extend OldLogoutUrl = iff(isempty(OldLogoutUrl) and array_length(RemovedLogoutUrls) > 0, tostring(RemovedLogoutUrls[0]), OldLogoutUrl),
+         NewLogoutUrl = iff(isempty(NewLogoutUrl) and array_length(AddedLogoutUrls) > 0, tostring(AddedLogoutUrls[0]), NewLogoutUrl)
+// --- Classify added redirects; the probe placeholder keeps rows with no additions alive through mv-apply ---
+| extend RedirectProbe = iff(array_length(AddedRedirects) == 0, dynamic([""]), AddedRedirects)
+| mv-apply Candidate = RedirectProbe to typeof(string) on (
+    summarize UntrustedRedirects = make_set_if(Candidate, isnotempty(Candidate) and not(Candidate has_any (TrustedDomains)) and Candidate !contains "localhost" and Candidate !contains "127.0.0.1"),
+              InsecureRedirects = make_set_if(Candidate, isnotempty(Candidate) and Candidate startswith "http://" and Candidate !contains "localhost" and Candidate !contains "127.0.0.1"),
+              WildcardRedirects = make_set_if(Candidate, isnotempty(Candidate) and Candidate contains "*")
+)
+// --- Signal evaluation ---
+| extend LogoutRemoved = (isnotempty(OldLogoutUrl) and (isempty(NewLogoutUrl) or NewLogoutUrl =~ "null"))
+                      or (array_length(RemovedLogoutUrls) > 0 and array_length(AddedLogoutUrls) == 0),
+         // first-time "Expose an API" with the default api://<guid> is routine; score a change to an existing URI or a non-default one
+         AppIdUriChanged = (isnotempty(OldAppIdUri) and OldAppIdUri != NewAppIdUri)
+                        or (isempty(OldAppIdUri) and isnotempty(NewAppIdUri) and not(NewAppIdUri matches regex @"^api://[0-9a-fA-F-]{36}$")),
+         // first-time publishing (old value empty) is not scored, only a repoint of an existing URL
+         AppProxyRepointed = (isnotempty(OldBackendUrl) and OldBackendUrl !~ NewBackendUrl)
+                          or (isnotempty(OldExternalUrl) and OldExternalUrl !~ NewExternalUrl),
+         DormantApp = array_length(PriorTouchedApps) > 0 and not(set_has_element(PriorTouchedApps, TargetObjectId))
+                      and not(set_has_element(RecentlyCreatedApps, TargetObjectId)),
+         NonAdminActor = IdentityFound == true and isnotempty(InitiatorUPN) and not(tostring(ActorRoles) has_any (AppAdminRoles)),
+         AppInitiated = isempty(InitiatorUPN) and isnotempty(InitiatorSPId) and InitiatorSPId !in (TrustedAutomation)
+// --- Score the change ---
+| extend RiskScore =
+      iff(array_length(WildcardRedirects) > 0, W_WildcardRedirect, 0)
+    + iff(array_length(UntrustedRedirects) > 0, W_UntrustedRedirect, 0)
+    + iff(array_length(InsecureRedirects) > 0, W_InsecureRedirect, 0)
+    + iff(LogoutRemoved, W_LogoutRemoved, 0)
+    + iff(AppIdUriChanged, W_AppIdUriChanged, 0)
+    + iff(AppProxyRepointed, W_AppProxyRepointed, 0)
+    + iff(DormantApp, W_DormantApp, 0)
+    + iff(NonAdminActor, W_NonAdminActor, 0)
+    + iff(AppInitiated, W_AppInitiated, 0)
+| where RiskScore >= FireThreshold
+| extend Risk_1 = iff(array_length(WildcardRedirects) > 0, "Wildcard redirect URI added", ""),
+         Risk_2 = iff(array_length(UntrustedRedirects) > 0, "Redirect added outside trusted domains", ""),
+         Risk_3 = iff(array_length(InsecureRedirects) > 0, "Plain http redirect added", ""),
+         Risk_4 = iff(LogoutRemoved, "Logout URL removed or blanked", ""),
+         Risk_5 = iff(AppIdUriChanged, "Application ID URI changed", ""),
+         Risk_6 = iff(DormantApp, "App untouched for 14 days before this change", ""),
+         Risk_7 = iff(NonAdminActor, "Initiator holds no application admin role", ""),
+         Risk_8 = iff(AppInitiated, "Change made by a non-allowlisted service principal", ""),
+         Risk_9 = iff(AppProxyRepointed, "Application Proxy URL repointed", "")
+| extend RiskIndicators = trim(@"\s\|\s*$", strcat(
+      iff(isnotempty(Risk_1), strcat(Risk_1, " | "), ""),
+      iff(isnotempty(Risk_2), strcat(Risk_2, " | "), ""),
+      iff(isnotempty(Risk_3), strcat(Risk_3, " | "), ""),
+      iff(isnotempty(Risk_4), strcat(Risk_4, " | "), ""),
+      iff(isnotempty(Risk_5), strcat(Risk_5, " | "), ""),
+      iff(isnotempty(Risk_6), strcat(Risk_6, " | "), ""),
+      iff(isnotempty(Risk_7), strcat(Risk_7, " | "), ""),
+      iff(isnotempty(Risk_8), strcat(Risk_8, " | "), ""),
+      iff(isnotempty(Risk_9), strcat(Risk_9, " | "), "")))
+| extend UpdatedBy = iff(isnotempty(InitiatorUPN), InitiatorUPN, InitiatorApp),
+         InitiatorName = tostring(split(InitiatorUPN, "@", 0)[0]),
+         InitiatorUPNSuffix = tostring(split(InitiatorUPN, "@", 1)[0]),
+         PrimarySuspectUrl = case(array_length(WildcardRedirects) > 0, tostring(WildcardRedirects[0]),
+                                  array_length(UntrustedRedirects) > 0, tostring(UntrustedRedirects[0]),
+                                  AppProxyRepointed and isnotempty(OldBackendUrl) and OldBackendUrl !~ NewBackendUrl, NewBackendUrl,
+                                  AppProxyRepointed, NewExternalUrl,
+                                  "")
+| project EndTime, TargetAppName, TargetObjectId, OperationName, UpdatedBy, InitiatorUPN, InitiatorName, InitiatorUPNSuffix, InitiatorId, InitiatorIP, InitiatorApp, InitiatorSPId, UserAgent, ActorJobTitle, ActorDepartment, ActorRoles, AddedRedirects, RemovedRedirects, UntrustedRedirects, InsecureRedirects, WildcardRedirects, OldLogoutUrl, NewLogoutUrl, OldAppIdUri, NewAppIdUri, OldBackendUrl, NewBackendUrl, OldExternalUrl, NewExternalUrl, PrimarySuspectUrl, RiskScore, RiskIndicators
+| sort by RiskScore desc, EndTime desc

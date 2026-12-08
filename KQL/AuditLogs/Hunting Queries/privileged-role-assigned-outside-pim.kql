@@ -1,0 +1,184 @@
+// =====================================================================
+// Privileged Role Assignment Outside PIM - Composite Risk
+// =====================================================================
+// Description : Scores every successful direct assignment of a privileged Entra ID role made outside PIM. Direct
+//               assignments bypass approval, MFA enforcement and time bound access, so the bypass itself carries a
+//               floor score, and role tier, first time initiator, fresh or disabled target, service principal
+//               target, unreviewed automation and PIM's own out of band alert stack on top. Routine IAM activity
+//               stays below the gate while Tier 0 grants and staging patterns fire on their own.
+// Type        : Detection
+//
+// Tables      : AuditLogs, IdentityInfo
+// Connectors  : Microsoft Entra ID (Diagnostic Settings streaming AuditLogs); UEBA (Behavior Analytics) populates
+//               IdentityInfo
+// License     : Microsoft Sentinel. UEBA must be enabled for IdentityInfo; the fresh target, disabled target,
+//               service account and MFA signals degrade to silence without it while every other signal keeps working
+//
+// Tuning      : - Query period must be P14D - the 14d initiator baseline only resolves if the rule looks back that
+//                 far, and 14 days is the platform maximum for a scheduled rule.
+//               - TrustedInitiators: run the query for 14 days without the score gate and summarise by Initiator;
+//                 migrate what you find to the PIM APIs and add only reviewed automation to the list.
+//               - RoleTiers holds current display names only. Renamed roles silently fall out of string lists, so
+//                 review yours against the Entra permissions reference and use the RoleTemplateId output to pin
+//                 identifiers where names drift.
+//               - FireThreshold defaults to 5. Lower it to 4 in tenants where direct assignments are rare, to
+//                 surface established initiators touching non critical tiers.
+//               - FreshAccountDays defaults to 7d; raise it where onboarding routinely pairs new accounts with
+//                 privileged roles.
+//
+// Known FPs   : - IAM teams making routine direct assignments of non critical roles - the floor scores 2 and stays
+//                 silent without stacked evidence.
+//               - Provisioning automation - an established application scores 4 and stays silent; a new application
+//                 fires once for review, then either migrates to PIM or enters TrustedInitiators.
+//               - Break glass drills - a critical role assigned directly fires at 5 on purpose; that page is the
+//                 point of the drill.
+//
+// Author      : Bartosz Wysocki | https://www.itprofessor.cloud
+// Version     : 1.0 | 2026-07-12
+// =====================================================================
+let DetectionWindow = 1h;          // rule runs hourly; only the last run interval is scored
+let BaselineWindow = 14d;          // initiator history depth; equals the rule query period, the platform maximum
+let IdentityLookback = 14d;        // how far back IdentityInfo snapshots are read
+let FreshAccountDays = 7d;         // target accounts younger than this count as fresh
+let FireThreshold = 5;             // minimum RiskScore for a row to alert
+let TrustedInitiators = dynamic([]); // reviewed IAM automation allowed to assign directly
+let PimServiceIdentities = dynamic(["MS-PIM", "MS-PIM-Fairfax"]); // PIM provisioning identities; their writes are PIM managed
+// Scoring weights - serious signals clear the threshold alone, soft signals stack
+let W_OutsidePimFloor = 2;         // floor: a privileged role assigned directly, without PIM
+let W_CriticalRole = 3;            // role sits in the Critical tier below
+let W_FirstTimeInitiator = 3;      // initiator has no direct assignment history before this window
+let W_FreshTarget = 2;             // target account created within FreshAccountDays
+let W_DisabledTarget = 3;          // target account is disabled, the staging pattern
+let W_TargetServicePrincipal = 2;  // directory role landed on a service principal
+let W_AppInitiated = 2;            // assignment initiated by an application rather than a person
+let W_PimAlertRaised = 1;          // PIM itself flagged an out of band assignment for the same target
+// Role tiers - current display names only; renamed roles silently fall out, check against the permissions reference
+let RoleTiers = datatable(RoleName: string, RoleTier: string) [
+    "Global Administrator", "Critical",
+    "Privileged Role Administrator", "Critical",
+    "Privileged Authentication Administrator", "Critical",
+    "Partner Tier2 Support", "Critical",
+    "Partner Tier1 Support", "Privileged",
+    "Security Administrator", "Privileged",
+    "Exchange Administrator", "Privileged",
+    "SharePoint Administrator", "Privileged",
+    "User Administrator", "Privileged",
+    "Authentication Administrator", "Privileged",
+    "Conditional Access Administrator", "Privileged",
+    "Application Administrator", "Privileged",
+    "Cloud Application Administrator", "Privileged",
+    "Hybrid Identity Administrator", "Privileged",
+    "Intune Administrator", "Privileged",
+    "Helpdesk Administrator", "Privileged",
+    "Directory Writers", "Privileged",
+    "Global Reader", "Privileged",
+    "Security Operator", "Privileged",
+    "Security Reader", "Privileged"
+];
+// Lookup - direct assigners in the 13 days before the detection window, so events cannot baseline themselves
+let InitiatorHistory = AuditLogs
+    | where TimeGenerated between (ago(BaselineWindow) .. ago(DetectionWindow))
+    | where Category =~ "RoleManagement"
+    | where LoggedByService =~ "Core Directory"
+    | where OperationName =~ "Add member to role"
+    | extend HistInitiator = tostring(iff(isnotempty(InitiatedBy.app.displayName), InitiatedBy.app.displayName, InitiatedBy.user.userPrincipalName))
+    | where isnotempty(HistInitiator) and HistInitiator !in~ (PimServiceIdentities)
+    | summarize HistoricalCount = count() by HistInitiator;
+// Guard - the first time signal needs the baseline to hold data
+let HasHistory = toscalar(InitiatorHistory | summarize count());
+// Lookup - latest identity snapshot per object id, read for target and initiator
+let IdentitySnapshot = materialize(IdentityInfo
+    | where TimeGenerated > ago(IdentityLookback)
+    | extend AccountObjectId = tolower(AccountObjectId)
+    | summarize arg_max(TimeGenerated, AccountUPN, AccountDisplayName, AccountCreationTime, IsAccountEnabled, IsServiceAccount, IsMFARegistered, Department, JobTitle, Manager, AssignedRoles, UserType) by AccountObjectId);
+// Lookup - targets PIM itself flagged inside the detection window
+let PimFlagged = AuditLogs
+    | where TimeGenerated > ago(DetectionWindow)
+    | where Category =~ "RoleManagement"
+    | where OperationName has_cs "outside of PIM"
+    | mv-apply FlaggedResource = TargetResources on (
+        where FlaggedResource.type in~ ("User", "ServicePrincipal")
+        | extend FlaggedTargetId = tolower(tostring(FlaggedResource.id)))
+    | where isnotempty(FlaggedTargetId)
+    | distinct FlaggedTargetId
+    | extend PimAlerted = true;
+// Main pipeline - one row per initiator, target and role, scored on positive evidence only
+AuditLogs
+| where TimeGenerated > ago(DetectionWindow)
+| where Category =~ "RoleManagement"
+| where LoggedByService =~ "Core Directory"
+| where OperationName =~ "Add member to role"
+| where ResultType =~ "success" or Result =~ "success"
+| extend InitiatorApp = tostring(InitiatedBy.app.displayName)
+| extend InitiatorUpn = tostring(InitiatedBy.user.userPrincipalName)
+| extend InitiatorId = tolower(tostring(InitiatedBy.user.id))
+| extend InitiatorIp = tostring(iff(isnotempty(InitiatedBy.user.ipAddress), InitiatedBy.user.ipAddress, InitiatedBy.app.ipAddress))
+| extend Initiator = iff(isnotempty(InitiatorApp), InitiatorApp, InitiatorUpn)
+| where isnotempty(Initiator)
+| where Initiator !in~ (PimServiceIdentities)
+| where Initiator !in~ (TrustedInitiators)
+| mv-apply TargetResource = TargetResources on (
+    where TargetResource.type in~ ("User", "ServicePrincipal")
+    | extend TargetId = tolower(tostring(TargetResource.id)),
+             TargetType = tostring(TargetResource.type),
+             Target = tostring(iff(TargetResource.type =~ "ServicePrincipal", TargetResource.displayName, TargetResource.userPrincipalName)),
+             TargetProps = TargetResource.modifiedProperties)
+| mv-apply Property = TargetProps on (
+    where Property.displayName in~ ("Role.DisplayName", "Role.TemplateId")
+    | summarize AssignedRoleName = take_anyif(trim('"', tostring(Property.newValue)), Property.displayName =~ "Role.DisplayName"),
+                RoleTemplateId = take_anyif(tolower(trim('"', tostring(Property.newValue))), Property.displayName =~ "Role.TemplateId"))
+| where isnotempty(AssignedRoleName)
+| lookup kind=leftouter (RoleTiers) on $left.AssignedRoleName == $right.RoleName
+| where isnotempty(RoleTier)
+| summarize StartTime = min(TimeGenerated), EndTime = max(TimeGenerated),
+    arg_max(TimeGenerated, CorrelationId, InitiatorApp, InitiatorUpn, InitiatorId, InitiatorIp, Target, TargetType, RoleTier, RoleTemplateId)
+    by TargetId, AssignedRoleName, Initiator
+| join kind=leftouter (InitiatorHistory) on $left.Initiator == $right.HistInitiator
+| join kind=leftouter (IdentitySnapshot) on $left.TargetId == $right.AccountObjectId
+| join kind=leftouter (IdentitySnapshot
+    | project InitAccountObjectId = AccountObjectId, InitDepartment = Department, InitJobTitle = JobTitle, InitCurrentRoles = tostring(AssignedRoles), InitMfaRegistered = IsMFARegistered)
+    on $left.InitiatorId == $right.InitAccountObjectId
+| join kind=leftouter (PimFlagged) on $left.TargetId == $right.FlaggedTargetId
+| extend S_Floor = W_OutsidePimFloor
+| extend S_Critical = iff(RoleTier == "Critical", W_CriticalRole, 0)
+| extend S_FirstTime = iff(HasHistory > 0 and isnull(HistoricalCount), W_FirstTimeInitiator, 0)
+| extend S_FreshTarget = iff(isnotempty(AccountCreationTime) and AccountCreationTime > ago(FreshAccountDays), W_FreshTarget, 0)
+| extend S_DisabledTarget = iff(IsAccountEnabled == false, W_DisabledTarget, 0)
+| extend S_SpTarget = iff(TargetType =~ "ServicePrincipal", W_TargetServicePrincipal, 0)
+| extend S_AppInitiated = iff(isnotempty(InitiatorApp), W_AppInitiated, 0)
+| extend S_PimAlert = iff(PimAlerted == true, W_PimAlertRaised, 0)
+| extend RiskScore = S_Floor + S_Critical + S_FirstTime + S_FreshTarget + S_DisabledTarget + S_SpTarget + S_AppInitiated + S_PimAlert
+| where RiskScore >= FireThreshold
+| extend Risk_1 = "Privileged role assigned directly, outside PIM"
+| extend Risk_2 = iff(S_Critical > 0, strcat("Critical role: ", AssignedRoleName), "")
+| extend Risk_3 = iff(S_FirstTime > 0, "First direct assignment by this initiator in the baseline window", "")
+| extend Risk_4 = iff(S_FreshTarget > 0, strcat("Target account created ", format_datetime(AccountCreationTime, "yyyy-MM-dd")), "")
+| extend Risk_5 = iff(S_DisabledTarget > 0, "Target account is disabled", "")
+| extend Risk_6 = iff(S_SpTarget > 0, "Target is a service principal", "")
+| extend Risk_7 = iff(S_AppInitiated > 0, strcat("Assignment initiated by application: ", InitiatorApp), "")
+| extend Risk_8 = iff(S_PimAlert > 0, "PIM flagged an out of band assignment for this target", "")
+| extend RiskIndicators = trim(@"\s\|\s*$", strcat(
+    iff(isnotempty(Risk_1), strcat(Risk_1, " | "), ""),
+    iff(isnotempty(Risk_2), strcat(Risk_2, " | "), ""),
+    iff(isnotempty(Risk_3), strcat(Risk_3, " | "), ""),
+    iff(isnotempty(Risk_4), strcat(Risk_4, " | "), ""),
+    iff(isnotempty(Risk_5), strcat(Risk_5, " | "), ""),
+    iff(isnotempty(Risk_6), strcat(Risk_6, " | "), ""),
+    iff(isnotempty(Risk_7), strcat(Risk_7, " | "), ""),
+    iff(isnotempty(Risk_8), strcat(Risk_8, " | "), "")))
+| extend InitiatorType = iff(isnotempty(InitiatorApp), "Application", "User")
+| extend TargetHomeDomain = iff(Target contains "#EXT#", extract(@"_([^_]+)#EXT#", 1, Target), "")
+| extend TargetName = tostring(split(Target, "@", 0)[0])
+| extend TargetUPNSuffix = tostring(split(Target, "@", 1)[0])
+| extend Name = tostring(split(InitiatorUpn, "@", 0)[0])
+| extend UPNSuffix = tostring(split(InitiatorUpn, "@", 1)[0])
+| project StartTime, EndTime, Initiator, InitiatorType, InitiatorUpn, InitiatorId, InitiatorIp, InitiatorApp, Name, UPNSuffix,
+    InitDepartment, InitJobTitle, InitCurrentRoles, InitMfaRegistered,
+    HistAssignments = coalesce(HistoricalCount, 0),
+    Target, TargetId, TargetType, TargetName, TargetUPNSuffix, TargetHomeDomain,
+    TargetUpn = AccountUPN, TargetDisplay = AccountDisplayName, TargetCreated = AccountCreationTime,
+    TargetEnabled = IsAccountEnabled, TargetIsSvcAcct = IsServiceAccount, TargetMfaRegistered = IsMFARegistered,
+    TargetDepartment = Department, TargetJobTitle = JobTitle, TargetManager = Manager,
+    TargetCurrentRoles = tostring(AssignedRoles), TargetUserType = UserType,
+    AssignedRoleName, RoleTier, RoleTemplateId, CorrelationId, RiskScore, RiskIndicators
+| sort by RiskScore desc, EndTime desc

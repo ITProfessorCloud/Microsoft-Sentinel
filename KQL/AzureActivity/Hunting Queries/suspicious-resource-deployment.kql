@@ -1,0 +1,127 @@
+// =====================================================================
+// Suspicious Resource Deployment - Azure Activity
+// =====================================================================
+// Description : Detects suspicious Azure control-plane deployments from AzureActivity. Rarity is keyed on the caller
+//               and the operation, never the caller's source IP, which removes roaming-admin and CI/CD false
+//               positives. A 14-day success-only baseline records which callers deploy and which operations each
+//               caller has performed. The rule then fires on a caller new to the control plane (service principal,
+//               or a burst of distinct resources) or on any caller performing a watched high-value operation that is
+//               new for them. A weighted RiskIndicators field summarises why each caller surfaced.
+// Type        : Detection
+//
+// Tables      : AzureActivity
+// Connectors  : Azure Activity (one diagnostic-settings export per subscription in scope)
+// License     : Microsoft Sentinel
+//
+// Tuning      : - szOperationNames - the watched control-plane operation set; tune to your environment.
+//               - HighValueOps - the escalation / execution / persistence subset that fires on new-for-caller alone.
+//               - ExcludedCallers - known IaC / automation identities that deploy by design (UPN or SP object id).
+//               - BurstThreshold - distinct resources one caller touches in the window that count as a scripted
+//                 spree.
+//               - DetectionWindow / BaselineWindow - align DetectionWindow to run frequency; BaselineWindow drives
+//                 the query period.
+//               - Keep the rule query period at P14D - the 14-day baseline lookups only resolve if the rule itself
+//                 looks back that far.
+//
+// Known FPs   : - IaC pipelines / platform automation - already in the caller baseline, suppressed unless a
+//                 high-value op is new for them; add to ExcludedCallers if still noisy.
+//               - New hires running their first deployment - the new-caller path requires a service principal or a
+//                 resource burst, so a single interactive write does not fire.
+//               - Routine VM / deployment writes by established callers - no longer alert on their own.
+//
+// Author      : Bartosz Wysocki | https://www.itprofessor.cloud
+// Version     : 1.0 | 2026-06-17
+// =====================================================================
+let DetectionWindow = 1h;
+let BaselineWindow = 14d;
+let BurstThreshold = 10;             // distinct resources one caller touches in the window -> scripted spree
+let ExcludedCallers = dynamic([]);   // known automation, e.g. ["terraform@contoso.com", "<github-actions-sp-object-id>"]
+let szOperationNames = dynamic([
+"Microsoft.Resources/deployments/write",
+"Microsoft.Resources/subscriptions/resourceGroups/write",
+"Microsoft.Compute/virtualMachines/write",
+"Microsoft.Compute/virtualMachines/extensions/write",
+"Microsoft.Compute/virtualMachines/runCommand/action",
+"Microsoft.Web/sites/write",
+"Microsoft.Storage/storageAccounts/write",
+"Microsoft.Network/networkSecurityGroups/write",
+"Microsoft.Authorization/roleAssignments/write",
+"Microsoft.Authorization/roleDefinitions/write",
+"Microsoft.KeyVault/vaults/write",
+"Microsoft.KeyVault/vaults/accessPolicies/write",
+"Microsoft.Automation/automationAccounts/write",
+"Microsoft.Automation/automationAccounts/runbooks/write",
+"Microsoft.ManagedIdentity/userAssignedIdentities/write"
+]);
+let HighValueOps = dynamic([
+"Microsoft.Authorization/roleAssignments/write",
+"Microsoft.Authorization/roleDefinitions/write",
+"Microsoft.KeyVault/vaults/accessPolicies/write",
+"Microsoft.Compute/virtualMachines/extensions/write",
+"Microsoft.Compute/virtualMachines/runCommand/action",
+"Microsoft.Automation/automationAccounts/runbooks/write",
+"Microsoft.ManagedIdentity/userAssignedIdentities/write"
+]);
+let Activity = (windowStart:datetime, windowEnd:datetime) {
+    AzureActivity
+    | where TimeGenerated between (windowStart .. windowEnd)
+    | where OperationNameValue in~ (szOperationNames)
+    | where isnotempty(Caller)
+};
+let BaselineActivity = materialize(
+    Activity(ago(BaselineWindow), ago(DetectionWindow))
+    | where ActivityStatusValue in~ ("Success", "Succeeded"));
+let CallerBaseline = BaselineActivity | distinct Caller | extend SeenCaller = true;
+let CallerOpBaseline = BaselineActivity | distinct Caller, OperationNameValue | extend SeenOp = true;
+Activity(ago(DetectionWindow), now())
+| where Caller !in~ (ExcludedCallers)
+| extend ResourceType = strcat_array(array_slice(split(OperationNameValue, "/"), 0, -2), "/")
+| extend IsHighValueOp = OperationNameValue in~ (HighValueOps)
+| extend IsSuccess = ActivityStatusValue in~ ("Success", "Succeeded")
+| join kind=leftouter CallerOpBaseline on Caller, OperationNameValue
+| extend IsNewOpForCaller = isnull(SeenOp)
+| summarize
+    StartTime = min(TimeGenerated),
+    EndTime = max(TimeGenerated),
+    SuccessOps = countif(IsSuccess),
+    FailedOps = countif(ActivityStatusValue in~ ("Failed", "Failure")),
+    HighValueNewOpCount = countif(IsHighValueOp and IsNewOpForCaller and IsSuccess),
+    RoleAssignmentOps = countif(OperationNameValue =~ "Microsoft.Authorization/roleAssignments/write" and IsSuccess),
+    DistinctResources = dcountif(_ResourceId, IsSuccess),
+    HighValueNewOps = make_set_if(OperationNameValue, IsHighValueOp and IsNewOpForCaller and IsSuccess, 25),
+    Operations = make_set(OperationNameValue, 50),
+    ResourceTypes = make_set(ResourceType, 50),
+    ResourceGroups = make_set(ResourceGroup, 50),
+    Resources = make_set(_ResourceId, 50),
+    CallerIps = make_set(CallerIpAddress, 25),
+    CorrelationIds = make_set(CorrelationId, 25)
+  by Caller
+| where SuccessOps > 0
+| join kind=leftouter CallerBaseline on Caller
+| extend IsNewCaller = isnull(SeenCaller)
+| extend IsServicePrincipal = Caller !has "@"
+| where HighValueNewOpCount > 0 or (IsNewCaller and (IsServicePrincipal or DistinctResources >= BurstThreshold))
+| extend Risk_1 = iff(IsNewCaller, "NewCaller", "")
+| extend Risk_2 = iff(HighValueNewOpCount > 0, "HighValueOperation", "")
+| extend Risk_3 = iff(RoleAssignmentOps > 0, "RoleAssignmentChange", "")
+| extend Risk_4 = iff(IsServicePrincipal, "ServicePrincipalCaller", "")
+| extend Risk_5 = iff(DistinctResources >= BurstThreshold, "MultiResourceBurst", "")
+| extend Risk_6 = iff(FailedOps > 0, "FailuresPreceding", "")
+| extend RiskIndicators = trim(@"\s\|\s*$", strcat(
+    iff(isnotempty(Risk_1), strcat(Risk_1, " | "), ""),
+    iff(isnotempty(Risk_2), strcat(Risk_2, " | "), ""),
+    iff(isnotempty(Risk_3), strcat(Risk_3, " | "), ""),
+    iff(isnotempty(Risk_4), strcat(Risk_4, " | "), ""),
+    iff(isnotempty(Risk_5), strcat(Risk_5, " | "), ""),
+    iff(isnotempty(Risk_6), strcat(Risk_6, " | "), "")
+))
+| extend Name = iif(Caller has "@", tostring(split(Caller, "@", 0)[0]), ""),
+         UPNSuffix = iif(Caller has "@", tostring(split(Caller, "@", 1)[0]), ""),
+         AadUserId = iif(Caller !has "@", Caller, "")
+| project
+    StartTime, EndTime, RiskIndicators,
+    Caller, Name, UPNSuffix, AadUserId, IsServicePrincipal,
+    SuccessOps, FailedOps, DistinctResources, RoleAssignmentOps, HighValueNewOpCount,
+    HighValueNewOps, Operations, ResourceTypes, ResourceGroups, Resources,
+    IsNewCaller, CallerIps, CorrelationIds
+| sort by HighValueNewOpCount desc, DistinctResources desc

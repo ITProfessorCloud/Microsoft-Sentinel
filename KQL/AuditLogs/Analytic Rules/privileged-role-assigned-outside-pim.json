@@ -1,0 +1,129 @@
+{
+    "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+    "contentVersion": "1.0.0.0",
+    "parameters": {
+        "workspace": {
+            "type": "String"
+        }
+    },
+    "resources": [
+        {
+            "id": "[concat(resourceId('Microsoft.OperationalInsights/workspaces/providers', parameters('workspace'), 'Microsoft.SecurityInsights'),'/alertRules/privileged-role-assigned-outside-pim')]",
+            "name": "[concat(parameters('workspace'),'/Microsoft.SecurityInsights/privileged-role-assigned-outside-pim')]",
+            "type": "Microsoft.OperationalInsights/workspaces/providers/alertRules",
+            "kind": "Scheduled",
+            "apiVersion": "2023-12-01-preview",
+            "properties": {
+                "displayName": "Privileged Role Assignment Outside PIM - Composite Risk",
+                "description": "Scores every successful direct assignment of a privileged Entra ID role made outside PIM. Direct assignments bypass approval, MFA enforcement and time bound access, so the bypass itself carries a floor score, and role tier, first time initiator, fresh or disabled target, service principal target, unreviewed automation and PIM's own out of band alert stack on top. Routine IAM activity stays below the gate while Tier 0 grants and staging patterns fire on their own.\n\nTABLES: AuditLogs, IdentityInfo\nCONNECTORS: Microsoft Entra ID (Diagnostic Settings streaming AuditLogs); UEBA (Behavior Analytics) populates IdentityInfo\nLICENSE: Microsoft Sentinel. UEBA must be enabled for IdentityInfo; the fresh target, disabled target, service account and MFA signals degrade to silence without it while every other signal keeps working.\n\nTUNING:\n1. Query period must be P14D - the 14d initiator baseline only resolves if the rule looks back that far, and 14 days is the platform maximum for a scheduled rule.\n2. TrustedInitiators: run the query for 14 days without the score gate and summarise by Initiator; migrate what you find to the PIM APIs and add only reviewed automation to the list.\n3. RoleTiers holds current display names only. Renamed roles silently fall out of string lists, so review yours against the Entra permissions reference and use the RoleTemplateId output to pin identifiers where names drift.\n4. FireThreshold defaults to 5. Lower it to 4 in tenants where direct assignments are rare, to surface established initiators touching non critical tiers.\n5. FreshAccountDays defaults to 7d; raise it where onboarding routinely pairs new accounts with privileged roles.\n\nKNOWN FALSE POSITIVES:\n1. IAM teams making routine direct assignments of non critical roles - the floor scores 2 and stays silent without stacked evidence.\n2. Provisioning automation - an established application scores 4 and stays silent; a new application fires once for review, then either migrates to PIM or enters TrustedInitiators.\n3. Break glass drills - a critical role assigned directly fires at 5 on purpose; that page is the point of the drill.\n\nINVESTIGATION STEPS:\n1. Ask the initiator for the change ticket behind the assignment.\n2. Review the target account: creation date, enabled state, current roles and sign in activity since StartTime.\n3. Review the initiator session: IP address and recent AuditLogs activity for further role or credential changes.\n4. Check whether the same target appears in the companion novelty rule for first time role pairings.\n5. If malicious, remove the assignment, revoke the target and initiator sessions and treat the initiator identity as compromised until the session origin is explained.\n\nBLIND SPOTS:\nEligible assignments and PIM managed operations are out of scope by design; membership changes to role assignable groups never appear in these events; a compromised established initiator assigning non critical roles in its own pattern scores 2 unless other signals stack; custom directory roles and roles outside the tier list are invisible; initiators quiet for more than 14 days refire as first time once.\n\nAuthor: Bartosz Wysocki | https://www.itprofessor.cloud\nVersion: 1.0 | 2026-07-12",
+                "severity": "High",
+                "enabled": true,
+                "query": "// =====================================================================\n// Privileged Role Assignment Outside PIM - Composite Risk\n// =====================================================================\n// Tables  : AuditLogs, IdentityInfo\n// License : Microsoft Sentinel; UEBA required for IdentityInfo (fresh, disabled, service account and MFA signals degrade to silence without it)\n// Tuning  : see rule description for full tuning notes\n// Author  : Bartosz Wysocki | itprofessor.cloud\n// Version : 1.0 | 2026-07-12\n// =====================================================================\nlet DetectionWindow = 1h;          // rule runs hourly; only the last run interval is scored\nlet BaselineWindow = 14d;          // initiator history depth; equals the rule query period, the platform maximum\nlet IdentityLookback = 14d;        // how far back IdentityInfo snapshots are read\nlet FreshAccountDays = 7d;         // target accounts younger than this count as fresh\nlet FireThreshold = 5;             // minimum RiskScore for a row to alert\nlet TrustedInitiators = dynamic([]); // reviewed IAM automation allowed to assign directly\nlet PimServiceIdentities = dynamic([\"MS-PIM\", \"MS-PIM-Fairfax\"]); // PIM provisioning identities; their writes are PIM managed\n// Scoring weights - serious signals clear the threshold alone, soft signals stack\nlet W_OutsidePimFloor = 2;         // floor: a privileged role assigned directly, without PIM\nlet W_CriticalRole = 3;            // role sits in the Critical tier below\nlet W_FirstTimeInitiator = 3;      // initiator has no direct assignment history before this window\nlet W_FreshTarget = 2;             // target account created within FreshAccountDays\nlet W_DisabledTarget = 3;          // target account is disabled, the staging pattern\nlet W_TargetServicePrincipal = 2;  // directory role landed on a service principal\nlet W_AppInitiated = 2;            // assignment initiated by an application rather than a person\nlet W_PimAlertRaised = 1;          // PIM itself flagged an out of band assignment for the same target\n// Role tiers - current display names only; renamed roles silently fall out, check against the permissions reference\nlet RoleTiers = datatable(RoleName: string, RoleTier: string) [\n    \"Global Administrator\", \"Critical\",\n    \"Privileged Role Administrator\", \"Critical\",\n    \"Privileged Authentication Administrator\", \"Critical\",\n    \"Partner Tier2 Support\", \"Critical\",\n    \"Partner Tier1 Support\", \"Privileged\",\n    \"Security Administrator\", \"Privileged\",\n    \"Exchange Administrator\", \"Privileged\",\n    \"SharePoint Administrator\", \"Privileged\",\n    \"User Administrator\", \"Privileged\",\n    \"Authentication Administrator\", \"Privileged\",\n    \"Conditional Access Administrator\", \"Privileged\",\n    \"Application Administrator\", \"Privileged\",\n    \"Cloud Application Administrator\", \"Privileged\",\n    \"Hybrid Identity Administrator\", \"Privileged\",\n    \"Intune Administrator\", \"Privileged\",\n    \"Helpdesk Administrator\", \"Privileged\",\n    \"Directory Writers\", \"Privileged\",\n    \"Global Reader\", \"Privileged\",\n    \"Security Operator\", \"Privileged\",\n    \"Security Reader\", \"Privileged\"\n];\n// Lookup - direct assigners in the 13 days before the detection window, so events cannot baseline themselves\nlet InitiatorHistory = AuditLogs\n    | where TimeGenerated between (ago(BaselineWindow) .. ago(DetectionWindow))\n    | where Category =~ \"RoleManagement\"\n    | where LoggedByService =~ \"Core Directory\"\n    | where OperationName =~ \"Add member to role\"\n    | extend HistInitiator = tostring(iff(isnotempty(InitiatedBy.app.displayName), InitiatedBy.app.displayName, InitiatedBy.user.userPrincipalName))\n    | where isnotempty(HistInitiator) and HistInitiator !in~ (PimServiceIdentities)\n    | summarize HistoricalCount = count() by HistInitiator;\n// Guard - the first time signal needs the baseline to hold data\nlet HasHistory = toscalar(InitiatorHistory | summarize count());\n// Lookup - latest identity snapshot per object id, read for target and initiator\nlet IdentitySnapshot = materialize(IdentityInfo\n    | where TimeGenerated > ago(IdentityLookback)\n    | extend AccountObjectId = tolower(AccountObjectId)\n    | summarize arg_max(TimeGenerated, AccountUPN, AccountDisplayName, AccountCreationTime, IsAccountEnabled, IsServiceAccount, IsMFARegistered, Department, JobTitle, Manager, AssignedRoles, UserType) by AccountObjectId);\n// Lookup - targets PIM itself flagged inside the detection window\nlet PimFlagged = AuditLogs\n    | where TimeGenerated > ago(DetectionWindow)\n    | where Category =~ \"RoleManagement\"\n    | where OperationName has_cs \"outside of PIM\"\n    | mv-apply FlaggedResource = TargetResources on (\n        where FlaggedResource.type in~ (\"User\", \"ServicePrincipal\")\n        | extend FlaggedTargetId = tolower(tostring(FlaggedResource.id)))\n    | where isnotempty(FlaggedTargetId)\n    | distinct FlaggedTargetId\n    | extend PimAlerted = true;\n// Main pipeline - one row per initiator, target and role, scored on positive evidence only\nAuditLogs\n| where TimeGenerated > ago(DetectionWindow)\n| where Category =~ \"RoleManagement\"\n| where LoggedByService =~ \"Core Directory\"\n| where OperationName =~ \"Add member to role\"\n| where ResultType =~ \"success\" or Result =~ \"success\"\n| extend InitiatorApp = tostring(InitiatedBy.app.displayName)\n| extend InitiatorUpn = tostring(InitiatedBy.user.userPrincipalName)\n| extend InitiatorId = tolower(tostring(InitiatedBy.user.id))\n| extend InitiatorIp = tostring(iff(isnotempty(InitiatedBy.user.ipAddress), InitiatedBy.user.ipAddress, InitiatedBy.app.ipAddress))\n| extend Initiator = iff(isnotempty(InitiatorApp), InitiatorApp, InitiatorUpn)\n| where isnotempty(Initiator)\n| where Initiator !in~ (PimServiceIdentities)\n| where Initiator !in~ (TrustedInitiators)\n| mv-apply TargetResource = TargetResources on (\n    where TargetResource.type in~ (\"User\", \"ServicePrincipal\")\n    | extend TargetId = tolower(tostring(TargetResource.id)),\n             TargetType = tostring(TargetResource.type),\n             Target = tostring(iff(TargetResource.type =~ \"ServicePrincipal\", TargetResource.displayName, TargetResource.userPrincipalName)),\n             TargetProps = TargetResource.modifiedProperties)\n| mv-apply Property = TargetProps on (\n    where Property.displayName in~ (\"Role.DisplayName\", \"Role.TemplateId\")\n    | summarize AssignedRoleName = take_anyif(trim('\"', tostring(Property.newValue)), Property.displayName =~ \"Role.DisplayName\"),\n                RoleTemplateId = take_anyif(tolower(trim('\"', tostring(Property.newValue))), Property.displayName =~ \"Role.TemplateId\"))\n| where isnotempty(AssignedRoleName)\n| lookup kind=leftouter (RoleTiers) on $left.AssignedRoleName == $right.RoleName\n| where isnotempty(RoleTier)\n| summarize StartTime = min(TimeGenerated), EndTime = max(TimeGenerated),\n    arg_max(TimeGenerated, CorrelationId, InitiatorApp, InitiatorUpn, InitiatorId, InitiatorIp, Target, TargetType, RoleTier, RoleTemplateId)\n    by TargetId, AssignedRoleName, Initiator\n| join kind=leftouter (InitiatorHistory) on $left.Initiator == $right.HistInitiator\n| join kind=leftouter (IdentitySnapshot) on $left.TargetId == $right.AccountObjectId\n| join kind=leftouter (IdentitySnapshot\n    | project InitAccountObjectId = AccountObjectId, InitDepartment = Department, InitJobTitle = JobTitle, InitCurrentRoles = tostring(AssignedRoles), InitMfaRegistered = IsMFARegistered)\n    on $left.InitiatorId == $right.InitAccountObjectId\n| join kind=leftouter (PimFlagged) on $left.TargetId == $right.FlaggedTargetId\n| extend S_Floor = W_OutsidePimFloor\n| extend S_Critical = iff(RoleTier == \"Critical\", W_CriticalRole, 0)\n| extend S_FirstTime = iff(HasHistory > 0 and isnull(HistoricalCount), W_FirstTimeInitiator, 0)\n| extend S_FreshTarget = iff(isnotempty(AccountCreationTime) and AccountCreationTime > ago(FreshAccountDays), W_FreshTarget, 0)\n| extend S_DisabledTarget = iff(IsAccountEnabled == false, W_DisabledTarget, 0)\n| extend S_SpTarget = iff(TargetType =~ \"ServicePrincipal\", W_TargetServicePrincipal, 0)\n| extend S_AppInitiated = iff(isnotempty(InitiatorApp), W_AppInitiated, 0)\n| extend S_PimAlert = iff(PimAlerted == true, W_PimAlertRaised, 0)\n| extend RiskScore = S_Floor + S_Critical + S_FirstTime + S_FreshTarget + S_DisabledTarget + S_SpTarget + S_AppInitiated + S_PimAlert\n| where RiskScore >= FireThreshold\n| extend Risk_1 = \"Privileged role assigned directly, outside PIM\"\n| extend Risk_2 = iff(S_Critical > 0, strcat(\"Critical role: \", AssignedRoleName), \"\")\n| extend Risk_3 = iff(S_FirstTime > 0, \"First direct assignment by this initiator in the baseline window\", \"\")\n| extend Risk_4 = iff(S_FreshTarget > 0, strcat(\"Target account created \", format_datetime(AccountCreationTime, \"yyyy-MM-dd\")), \"\")\n| extend Risk_5 = iff(S_DisabledTarget > 0, \"Target account is disabled\", \"\")\n| extend Risk_6 = iff(S_SpTarget > 0, \"Target is a service principal\", \"\")\n| extend Risk_7 = iff(S_AppInitiated > 0, strcat(\"Assignment initiated by application: \", InitiatorApp), \"\")\n| extend Risk_8 = iff(S_PimAlert > 0, \"PIM flagged an out of band assignment for this target\", \"\")\n| extend RiskIndicators = trim(@\"\\s\\|\\s*$\", strcat(\n    iff(isnotempty(Risk_1), strcat(Risk_1, \" | \"), \"\"),\n    iff(isnotempty(Risk_2), strcat(Risk_2, \" | \"), \"\"),\n    iff(isnotempty(Risk_3), strcat(Risk_3, \" | \"), \"\"),\n    iff(isnotempty(Risk_4), strcat(Risk_4, \" | \"), \"\"),\n    iff(isnotempty(Risk_5), strcat(Risk_5, \" | \"), \"\"),\n    iff(isnotempty(Risk_6), strcat(Risk_6, \" | \"), \"\"),\n    iff(isnotempty(Risk_7), strcat(Risk_7, \" | \"), \"\"),\n    iff(isnotempty(Risk_8), strcat(Risk_8, \" | \"), \"\")))\n| extend InitiatorType = iff(isnotempty(InitiatorApp), \"Application\", \"User\")\n| extend TargetHomeDomain = iff(Target contains \"#EXT#\", extract(@\"_([^_]+)#EXT#\", 1, Target), \"\")\n| extend TargetName = tostring(split(Target, \"@\", 0)[0])\n| extend TargetUPNSuffix = tostring(split(Target, \"@\", 1)[0])\n| extend Name = tostring(split(InitiatorUpn, \"@\", 0)[0])\n| extend UPNSuffix = tostring(split(InitiatorUpn, \"@\", 1)[0])\n| project StartTime, EndTime, Initiator, InitiatorType, InitiatorUpn, InitiatorId, InitiatorIp, InitiatorApp, Name, UPNSuffix,\n    InitDepartment, InitJobTitle, InitCurrentRoles, InitMfaRegistered,\n    HistAssignments = coalesce(HistoricalCount, 0),\n    Target, TargetId, TargetType, TargetName, TargetUPNSuffix, TargetHomeDomain,\n    TargetUpn = AccountUPN, TargetDisplay = AccountDisplayName, TargetCreated = AccountCreationTime,\n    TargetEnabled = IsAccountEnabled, TargetIsSvcAcct = IsServiceAccount, TargetMfaRegistered = IsMFARegistered,\n    TargetDepartment = Department, TargetJobTitle = JobTitle, TargetManager = Manager,\n    TargetCurrentRoles = tostring(AssignedRoles), TargetUserType = UserType,\n    AssignedRoleName, RoleTier, RoleTemplateId, CorrelationId, RiskScore, RiskIndicators\n| sort by RiskScore desc, EndTime desc",
+                "queryFrequency": "PT1H",
+                "queryPeriod": "P14D",
+                "triggerOperator": "GreaterThan",
+                "triggerThreshold": 0,
+                "suppressionDuration": "PT1H",
+                "suppressionEnabled": false,
+                "startTimeUtc": null,
+                "tactics": [
+                    "PrivilegeEscalation",
+                    "Persistence"
+                ],
+                "techniques": [
+                    "T1098",
+                    "T1078"
+                ],
+                "subTechniques": [
+                    "T1098.003",
+                    "T1078.004"
+                ],
+                "alertRuleTemplateName": null,
+                "incidentConfiguration": {
+                    "createIncident": true,
+                    "groupingConfiguration": {
+                        "enabled": true,
+                        "reopenClosedIncident": false,
+                        "lookbackDuration": "PT6H",
+                        "matchingMethod": "Selected",
+                        "groupByEntities": [
+                            "Account"
+                        ],
+                        "groupByAlertDetails": null,
+                        "groupByCustomDetails": null
+                    }
+                },
+                "eventGroupingSettings": {
+                    "aggregationKind": "AlertPerResult"
+                },
+                "alertDetailsOverride": {
+                    "alertDisplayNameFormat": "Privileged role outside PIM: {{AssignedRoleName}} to {{Target}} by {{Initiator}}",
+                    "alertDescriptionFormat": "{{Initiator}} directly assigned {{AssignedRoleName}} to {{Target}} without going through PIM. RiskIndicators in the custom details lists the signals behind this alert."
+                },
+                "customDetails": {
+                    "Role": "AssignedRoleName",
+                    "RoleTier": "RoleTier",
+                    "RoleTemplateId": "RoleTemplateId",
+                    "Initiator": "Initiator",
+                    "InitiatorType": "InitiatorType",
+                    "HistAssignments": "HistAssignments",
+                    "TargetAccount": "Target",
+                    "TargetType": "TargetType",
+                    "TargetCreated": "TargetCreated",
+                    "TargetEnabled": "TargetEnabled",
+                    "TargetIsSvcAcct": "TargetIsSvcAcct",
+                    "TargetHomeDomain": "TargetHomeDomain",
+                    "RiskScore": "RiskScore",
+                    "RiskIndicators": "RiskIndicators"
+                },
+                "entityMappings": [
+                    {
+                        "entityType": "Account",
+                        "fieldMappings": [
+                            {
+                                "identifier": "Name",
+                                "columnName": "Name"
+                            },
+                            {
+                                "identifier": "UPNSuffix",
+                                "columnName": "UPNSuffix"
+                            },
+                            {
+                                "identifier": "AadUserId",
+                                "columnName": "InitiatorId"
+                            }
+                        ]
+                    },
+                    {
+                        "entityType": "Account",
+                        "fieldMappings": [
+                            {
+                                "identifier": "Name",
+                                "columnName": "TargetName"
+                            },
+                            {
+                                "identifier": "UPNSuffix",
+                                "columnName": "TargetUPNSuffix"
+                            },
+                            {
+                                "identifier": "AadUserId",
+                                "columnName": "TargetId"
+                            }
+                        ]
+                    },
+                    {
+                        "entityType": "IP",
+                        "fieldMappings": [
+                            {
+                                "identifier": "Address",
+                                "columnName": "InitiatorIp"
+                            }
+                        ]
+                    }
+                ],
+                "sentinelEntitiesMappings": null,
+                "templateVersion": null
+            }
+        }
+    ]
+}

@@ -1,0 +1,124 @@
+{
+    "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+    "contentVersion": "1.0.0.0",
+    "parameters": {
+        "workspace": {
+            "type": "String"
+        }
+    },
+    "resources": [
+        {
+            "id": "[concat(resourceId('Microsoft.OperationalInsights/workspaces/providers', parameters('workspace'), 'Microsoft.SecurityInsights'),'/alertRules/azure-sensitive-subscription-ops')]",
+            "name": "[concat(parameters('workspace'),'/Microsoft.SecurityInsights/azure-sensitive-subscription-ops')]",
+            "type": "Microsoft.OperationalInsights/workspaces/providers/alertRules",
+            "kind": "Scheduled",
+            "apiVersion": "2023-12-01-preview",
+            "properties": {
+                "displayName": "Sensitive Subscription Operations - Behavioural",
+                "description": "Detects sensitive Azure control-plane operations (disk snapshots, disk and snapshot SAS exports, storage key listing, NSG writes) performed by a caller outside their own pattern: a caller with no sensitive-op history, a first-time operation for a known caller, a new source address, several operation classes in one window, or a burst. A single event qualifies, because the attacks these operations enable need exactly one. Routine automation, backup snapshots and IaC pipelines carry their own history and score zero, and callers who change addresses constantly are exempt from the new-address signal rather than allowed to spam it.\n\nTABLES: AzureActivity, IdentityInfo, AADServicePrincipalSignInLogs, AADManagedIdentitySignInLogs\nCONNECTORS: Azure Activity; Microsoft Entra ID (ServicePrincipal and ManagedIdentity sign-in logs); Microsoft Sentinel UEBA (IdentityInfo)\nLICENSE: Microsoft Sentinel; Azure Activity is free ingestion. UEBA and the sign-in tables only enrich (names, roles, department); every signal reads AzureActivity.\n\nTUNING:\n1. Query period must be P14D - the 14d baselines only resolve if the rule looks back that far.\n2. SensitiveOps - the operation list; extend from the resource provider operations reference, it runs to thousands.\n3. BurstFloor - operations in one window that count as a burst.\n4. IpChurnCap - callers with more historical addresses than this are IP churners; the new-address signal is disabled for them.\n5. BusinessStart / BusinessEnd - local working hours; TimeGenerated is UTC.\n\nKNOWN FALSE POSITIVES:\n1. Azure Backup and snapshot tooling: nightly bursts with history score two and stay silent.\n2. IaC pipelines writing NSGs on every deploy: history and fixed runners, score zero.\n3. A new operator's first sensitive operation fires once on NewCallerIdentity; one look per new pair of hands on sensitive controls is the point.\n\nINVESTIGATION STEPS:\n1. Read RiskIndicators; DiskExportAccess with NewSourceIp is snapshot exfiltration with stolen credentials.\n2. Read ResourceIdsSample; which disks, accounts and NSGs were touched is the blast radius.\n3. Check the caller: CallerName, CallerRoles, Department for humans; a GUID caller resolves via the sign-in joins.\n4. Compare NewIps and NewOpsForCaller against the caller's normal; the row shows both.\n5. Pivot on CorrelationIds for the full operation chains in AzureActivity.\n6. If malicious: revoke the caller's credentials, delete rogue snapshots and SAS access, rotate listed storage keys, and revert NSG changes.\n\nBLIND SPOTS:\nThe caller's Azure RBAC is not visible in these tables; the roles shown are Entra directory roles. The operation list is a starting set among thousands of provider operations. Data-plane theft that never touches the control plane belongs to the Key Vault lesson. An insider whose norm already includes these operations from their usual address stays inside their own baseline.\n\nAuthor: Bartosz Wysocki | https://www.itprofessor.cloud\nVersion: 1.0 | 2026-07-05",
+                "severity": "High",
+                "enabled": true,
+                "query": "// =====================================================================\n// Sensitive Subscription Operations - Behavioural\n// =====================================================================\n// Tables  : AzureActivity, IdentityInfo, AADServicePrincipalSignInLogs, AADManagedIdentitySignInLogs\n// License : Microsoft Sentinel; Azure Activity is free ingestion; UEBA and sign-in tables enrich only\n// Tuning  : see rule description for full tuning notes\n// Author  : Bartosz Wysocki | itprofessor.cloud\n// Version : 1.0 | 2026-07-05\n// =====================================================================\nlet DetectionWindow = 1h;\nlet BaselineLookback = 14d;       // per-caller history: known operations and known addresses\nlet IdentityLookback = 14d;       // UEBA context for human callers\nlet SpLookback = 14d;             // service principal and managed identity sign-ins, to name app callers\nlet BurstFloor = 5;               // operations in one window that count as a burst\nlet IpChurnCap = 10;              // more historical addresses than this disables the new-address signal\nlet BusinessStart = 7;\nlet BusinessEnd = 19;\nlet FireThreshold = 3;\n// Scoring weights - a disk export or an unknown caller fires alone; everything else stacks\nlet W_DiskExport = 3;             // a SAS export of a disk or snapshot; the download link for the data\nlet W_NewCaller = 3;              // no sensitive-op history at all in the lookback\nlet W_FirstTimeOp = 2;            // known caller, first time performing this operation\nlet W_NewSourceIp = 2;            // known caller, an address they have never used; disabled for IP churners\nlet W_MultiClass = 2;             // two or more sensitive operation classes in one window\nlet W_Burst = 2;                  // operation volume past BurstFloor\nlet W_OffHours = 1;               // activity outside working hours\nlet SensitiveOps = dynamic([\n\"microsoft.compute/snapshots/write\",\n\"microsoft.compute/disks/begingetaccess/action\",\n\"microsoft.compute/snapshots/begingetaccess/action\",\n\"microsoft.network/networksecuritygroups/write\",\n\"microsoft.storage/storageaccounts/listkeys/action\"\n]);\n// Sensitive control-plane events across the lookback, caller and class resolved once.\n// Materialised because both the detection window and the history read from it\nlet SensitiveActivity = materialize(AzureActivity\n    | where TimeGenerated > ago(BaselineLookback)\n    | extend OpName = tolower(OperationNameValue)\n    // keep the original rule's one good idea: any provider's listkeys counts\n    | where OpName in (SensitiveOps) or OpName endswith \"listkeys/action\"\n    | where ActivityStatusValue in~ (\"Success\", \"Succeeded\")   // both spellings appear across API versions\n    | extend Caller = tolower(Caller)\n    | where isnotempty(Caller)\n    | extend CallerType = iff(Caller has \"@\", \"User\", \"App\")\n    | extend OpClass = case(\n        OpName has \"begingetaccess\", \"DiskExport\",\n        OpName has \"snapshots\", \"Snapshot\",\n        OpName endswith \"listkeys/action\", \"KeyList\",\n        OpName has \"networksecuritygroups\", \"NsgWrite\",\n        \"Other\")\n    | extend HourOfDay = datetime_part(\"Hour\", TimeGenerated)\n    | extend OffHoursEvent = HourOfDay < BusinessStart or HourOfDay >= BusinessEnd or dayofweek(TimeGenerated) in (0d, 6d)\n);\nlet WindowEvents = SensitiveActivity | where TimeGenerated > ago(DetectionWindow);\nlet History = SensitiveActivity | where TimeGenerated <= ago(DetectionWindow);\n// The caller's known ground: operations they have performed before and addresses they have used\nlet CallerHistory = History\n    | summarize HistOps = make_set(OpName, 50),\n                HistIpSet = make_set(CallerIpAddress, 200),\n                HistIpCount = dcount(CallerIpAddress)\n      by Caller;\n// Human caller context\nlet IdentityContext = IdentityInfo\n    | where TimeGenerated > ago(IdentityLookback)\n    | summarize arg_max(TimeGenerated, AssignedRoles, Department, UserType) by AccountUPN = tolower(AccountUPN);\n// Display names for app callers: service principals by AppId, managed identities by object id\nlet SpNames = AADServicePrincipalSignInLogs\n    | where TimeGenerated > ago(SpLookback)\n    | summarize SpName = take_any(ServicePrincipalName) by AppId = tolower(AppId);\nlet MiNames = AADManagedIdentitySignInLogs\n    | where TimeGenerated > ago(SpLookback)\n    | where isnotempty(ServicePrincipalName) and isnotempty(ServicePrincipalId)\n    | summarize MiName = take_any(ServicePrincipalName) by ServicePrincipalId = tolower(ServicePrincipalId);\n// One row per caller and address, scored against the caller's own pattern\nWindowEvents\n| summarize\n    StartTime = min(TimeGenerated),\n    EndTime = max(TimeGenerated),\n    OpCount = count(),\n    SnapshotCount = countif(OpClass == \"Snapshot\"),\n    ExportCount = countif(OpClass == \"DiskExport\"),\n    ListKeysCount = countif(OpClass == \"KeyList\"),\n    NsgWriteCount = countif(OpClass == \"NsgWrite\"),\n    DistinctClasses = dcount(OpClass),\n    Operations = make_set(OpName, 15),\n    WindowOps = make_set(OpName, 50),\n    Subscriptions = make_set(SubscriptionId, 5),\n    ResourceGroups = make_set(ResourceGroup, 10),\n    ResourceIdsSample = make_set(_ResourceId, 10),\n    CorrelationIds = make_set(CorrelationId, 5),\n    IpSet = make_set(CallerIpAddress, 20),\n    PrimaryIp = take_any(CallerIpAddress),\n    TargetResourceId = take_any(_ResourceId),\n    OffHoursCount = countif(OffHoursEvent)\n  by Caller, CallerType, CallerIpAddress\n| join kind=leftouter CallerHistory on Caller\n| join kind=leftouter IdentityContext on $left.Caller == $right.AccountUPN\n| join kind=leftouter SpNames on $left.Caller == $right.AppId\n| join kind=leftouter MiNames on $left.Caller == $right.ServicePrincipalId\n| extend HasHistory = isnotnull(HistIpCount)\n| extend HistOps = iff(isnull(HistOps), dynamic([]), HistOps)\n| extend HistIpSet = iff(isnull(HistIpSet), dynamic([]), HistIpSet)\n| extend NewOpsForCaller = set_difference(WindowOps, HistOps)\n| extend NewIps = set_difference(IpSet, HistIpSet)\n| extend CallerRoles = tostring(AssignedRoles)\n| extend CallerName = iff(CallerType == \"User\", Caller, coalesce(SpName, MiName, Caller))\n| extend sDiskExport = ExportCount > 0\n| extend sNewCaller = not(HasHistory)\n| extend sFirstTimeOp = HasHistory and array_length(NewOpsForCaller) > 0\n| extend sNewSourceIp = HasHistory and HistIpCount <= IpChurnCap and array_length(NewIps) > 0\n| extend sMultiClass = DistinctClasses >= 2\n| extend sBurst = OpCount >= BurstFloor\n| extend sOffHours = OffHoursCount > 0\n| extend RiskScore =\n      iff(sDiskExport, W_DiskExport, 0)\n    + iff(sNewCaller, W_NewCaller, 0)\n    + iff(sFirstTimeOp, W_FirstTimeOp, 0)\n    + iff(sNewSourceIp, W_NewSourceIp, 0)\n    + iff(sMultiClass, W_MultiClass, 0)\n    + iff(sBurst, W_Burst, 0)\n    + iff(sOffHours, W_OffHours, 0)\n| where RiskScore >= FireThreshold\n| extend Name = tostring(split(Caller, \"@\", 0)[0]), UPNSuffix = tostring(split(Caller, \"@\", 1)[0])\n| extend Risk_1 = iff(sDiskExport, \"DiskExportAccess\", \"\")\n| extend Risk_2 = iff(sNewCaller, \"NewCallerIdentity\", \"\")\n| extend Risk_3 = iff(sFirstTimeOp, \"FirstTimeOperation\", \"\")\n| extend Risk_4 = iff(sNewSourceIp, \"NewSourceIp\", \"\")\n| extend Risk_5 = iff(sMultiClass, \"MultiClassActivity\", \"\")\n| extend Risk_6 = iff(sBurst, \"OperationBurst\", \"\")\n| extend Risk_7 = iff(sOffHours, \"OffHoursActivity\", \"\")\n| extend RiskIndicators = trim(@\"\\s\\|\\s*$\", strcat(\n    iff(isnotempty(Risk_1), strcat(Risk_1, \" | \"), \"\"),\n    iff(isnotempty(Risk_2), strcat(Risk_2, \" | \"), \"\"),\n    iff(isnotempty(Risk_3), strcat(Risk_3, \" | \"), \"\"),\n    iff(isnotempty(Risk_4), strcat(Risk_4, \" | \"), \"\"),\n    iff(isnotempty(Risk_5), strcat(Risk_5, \" | \"), \"\"),\n    iff(isnotempty(Risk_6), strcat(Risk_6, \" | \"), \"\"),\n    iff(isnotempty(Risk_7), strcat(Risk_7, \" | \"), \"\")\n))\n| project\n    StartTime, EndTime, RiskScore, RiskIndicators,\n    Caller, CallerName, Name, UPNSuffix, CallerType, PrimaryIp, IpSet, NewIps, HistIpCount,\n    OpCount, SnapshotCount, ExportCount, ListKeysCount, NsgWriteCount, DistinctClasses,\n    Operations, NewOpsForCaller, Subscriptions, ResourceGroups, ResourceIdsSample,\n    TargetResourceId, CorrelationIds, CallerRoles, Department, UserType, OffHoursCount\n| sort by RiskScore desc, EndTime desc\n",
+                "queryFrequency": "PT1H",
+                "queryPeriod": "P14D",
+                "triggerOperator": "GreaterThan",
+                "triggerThreshold": 0,
+                "suppressionDuration": "PT1H",
+                "suppressionEnabled": false,
+                "startTimeUtc": null,
+                "tactics": [
+                    "CredentialAccess",
+                    "DefenseEvasion"
+                ],
+                "techniques": [
+                    "T1003",
+                    "T1552",
+                    "T1562"
+                ],
+                "subTechniques": [
+                    "T1003.003",
+                    "T1562.007"
+                ],
+                "alertRuleTemplateName": null,
+                "incidentConfiguration": {
+                    "createIncident": true,
+                    "groupingConfiguration": {
+                        "enabled": true,
+                        "reopenClosedIncident": false,
+                        "lookbackDuration": "PT8H",
+                        "matchingMethod": "Selected",
+                        "groupByEntities": [
+                            "Account"
+                        ],
+                        "groupByAlertDetails": null,
+                        "groupByCustomDetails": null
+                    }
+                },
+                "eventGroupingSettings": {
+                    "aggregationKind": "AlertPerResult"
+                },
+                "alertDetailsOverride": {
+                    "alertDisplayNameFormat": "Sensitive Azure operation by {{CallerName}}",
+                    "alertDescriptionFormat": "{{CallerName}} performed {{OpCount}} sensitive subscription operations. Risk indicators: {{RiskIndicators}}"
+                },
+                "customDetails": {
+                    "RiskScore": "RiskScore",
+                    "RiskIndicators": "RiskIndicators",
+                    "CallerName": "CallerName",
+                    "OpCount": "OpCount",
+                    "SnapshotCount": "SnapshotCount",
+                    "ExportCount": "ExportCount",
+                    "ListKeysCount": "ListKeysCount",
+                    "NsgWriteCount": "NsgWriteCount",
+                    "DistinctClasses": "DistinctClasses",
+                    "Operations": "Operations",
+                    "NewOpsForCaller": "NewOpsForCaller",
+                    "NewIps": "NewIps",
+                    "HistIpCount": "HistIpCount",
+                    "Subscriptions": "Subscriptions",
+                    "ResourceGroups": "ResourceGroups",
+                    "ResourceIdsSample": "ResourceIdsSample",
+                    "CorrelationIds": "CorrelationIds",
+                    "CallerRoles": "CallerRoles",
+                    "Department": "Department",
+                    "UserType": "UserType"
+                },
+                "entityMappings": [
+                    {
+                        "entityType": "Account",
+                        "fieldMappings": [
+                            {
+                                "identifier": "Name",
+                                "columnName": "Name"
+                            },
+                            {
+                                "identifier": "UPNSuffix",
+                                "columnName": "UPNSuffix"
+                            }
+                        ]
+                    },
+                    {
+                        "entityType": "IP",
+                        "fieldMappings": [
+                            {
+                                "identifier": "Address",
+                                "columnName": "PrimaryIp"
+                            }
+                        ]
+                    },
+                    {
+                        "entityType": "AzureResource",
+                        "fieldMappings": [
+                            {
+                                "identifier": "ResourceId",
+                                "columnName": "TargetResourceId"
+                            }
+                        ]
+                    }
+                ],
+                "sentinelEntitiesMappings": null,
+                "templateVersion": null
+            }
+        }
+    ]
+}

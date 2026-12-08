@@ -1,0 +1,137 @@
+// =====================================================================
+// Entra ID PowerShell Client - Non-Directory Access Risk
+// =====================================================================
+// Description : Scores every successful token issuance to the retired Entra ID (Azure AD) PowerShell public client
+//               for any audience outside the directory APIs. The module was deprecated on 30 March 2024, lost
+//               support on 30 March 2025 and was switched off during the second half of 2025, so remaining use of
+//               this client id is either a legacy script or an attacker borrowing a pre-consented public client for
+//               token abuse. Weighted signals rank each event by audience sensitivity, first use, Identity
+//               Protection risk, guest status and directory roles, so known relics stay silent while resurrections
+//               and token phishing fire.
+// Type        : Detection
+//
+// Tables      : SigninLogs, AADNonInteractiveUserSignInLogs, IdentityInfo
+// Connectors  : Microsoft Entra ID (both the interactive and non-interactive sign in streams must be enabled); UEBA
+//               (Behavior Analytics) populates IdentityInfo
+// License     : Entra ID P1 for sign in log export. P2 adds the Identity Protection risk signals, which degrade to
+//               silence without it. UEBA is required for IdentityInfo; role and department enrichment degrades to
+//               silence without it
+//
+// Tuning      : - Query period must be P14D - the 14d client usage baseline only resolves if the rule looks back
+//                 that far.
+//               - Run the query for 14 days without the score gate and summarise by UserPrincipalName; migrate what
+//                 you find and add only reviewed identities to TrustedIdentities.
+//               - FireThreshold defaults to 5; a first use of the client fires on its own merit, established
+//                 identities need risk, guest or role evidence stacked on a sensitive audience.
+//               - Extend SensitiveResources with audiences you guard, for example Azure DevOps
+//                 499b84ac-1321-427f-aa17-267ca6975798.
+//               - ClientAppId can be repointed at another legacy public client, but every client needs its own
+//                 DirectoryResources equivalent and its own expected audience review.
+//
+// Known FPs   : - Legacy scripts that hardcode this pre-consented client id to mint ARM or Key Vault tokens -
+//                 established identities score 4 and stay silent; review and migrate rather than trusting them.
+//               - First run of an old runbook by a new engineer - fires once as a first use; that alert is correct,
+//                 investigate and migrate the script.
+//               - Identity Protection medium risk on an established member - scores 4 and stays silent; risk stacks,
+//                 it never carries the alert alone.
+//
+// Author      : Bartosz Wysocki | https://www.itprofessor.cloud
+// Version     : 1.0 | 2026-07-11
+// =====================================================================
+let DetectionWindow = 1h;          // rule runs hourly; only events inside the last run interval are scored
+let BaselineWindow = 14d;          // client usage history depth; must equal the rule query period
+let IdentityLookback = 14d;        // how far back IdentityInfo snapshots are read
+let FireThreshold = 5;             // minimum RiskScore for a row to alert
+let ClientAppId = "1b730954-1685-4b74-9bfd-dac224a7b894"; // retired Entra ID (Azure AD) PowerShell public client
+let TrustedIdentities = dynamic([]); // UPNs of reviewed legacy identities still permitted to use this client
+let DirectoryResources = dynamic(["00000002-0000-0000-c000-000000000000", "00000003-0000-0000-c000-000000000000"]); // AAD Graph and Microsoft Graph, the designed targets of this client
+// Scoring weights - no signal fires alone, pairs clear the threshold, soft signals only stack
+let W_NonDirectoryAccess = 2;      // floor: the retired directory client reached a non-directory API
+let W_NewUserForClient = 3;        // identity has no history with this client before the detection window
+let W_SensitiveResource = 2;       // token audience is a control or data plane API worth guarding
+let W_HighRiskSignIn = 3;          // Identity Protection scored the sign in high risk
+let W_MediumRiskSignIn = 2;        // Identity Protection scored the sign in medium risk
+let W_GuestUser = 2;               // token belongs to a B2B guest identity
+let W_PrivilegedUser = 2;          // identity holds Entra directory roles per IdentityInfo
+// Sensitive first party audiences - extend with the APIs you guard
+let SensitiveResources = datatable(ResourceIdentity: string, ResourceCategory: string) [
+    "797f4846-ba00-4fd7-ba43-dac1f8f63013", "Azure Service Management",
+    "cfa8b339-82a2-471a-a3c9-0fc0be7a4093", "Azure Key Vault",
+    "e406a681-f3d4-42a8-90b6-c2b029497af1", "Azure Storage",
+    "00000002-0000-0ff1-ce00-000000000000", "Exchange Online",
+    "00000003-0000-0ff1-ce00-000000000000", "SharePoint Online"
+];
+// Helper - normalise both sign in tables to one schema
+let ClientTokenEvents = (tableName: string) {
+    table(tableName)
+    | where TimeGenerated > ago(BaselineWindow)
+    | where AppId =~ ClientAppId
+    | where ResultType == "0"
+    | project TimeGenerated, UserId = tolower(UserId), UserPrincipalName,
+        UserDisplayName = column_ifexists("UserDisplayName", ""),
+        UserType = column_ifexists("UserType", ""),
+        IPAddress, UserAgent, ResourceIdentity = tolower(ResourceIdentity),
+        ResourceDisplayName, RiskLevelDuringSignIn, RiskState, SourceTable = tableName
+};
+// Fourteen days of successful token issuance to the client, read twice, so materialise it once
+let ClientSignIns = materialize(union isfuzzy=true
+    (ClientTokenEvents("SigninLogs")),
+    (ClientTokenEvents("AADNonInteractiveUserSignInLogs")));
+// Lookup - identities that used the client before the detection window, so events cannot baseline themselves
+let BaselineUsers = ClientSignIns
+    | where TimeGenerated between (ago(BaselineWindow) .. ago(DetectionWindow))
+    | distinct UserId
+    | extend SeenBefore = true;
+// Guard - the first use signal only fires when the baseline actually holds data
+let HasHistory = toscalar(BaselineUsers | summarize count());
+// Lookup - latest identity snapshot per object id, for role and department enrichment
+let IdentitySnapshot = IdentityInfo
+    | where TimeGenerated > ago(IdentityLookback)
+    | extend AccountObjectId = tolower(AccountObjectId)
+    | summarize arg_max(TimeGenerated, AssignedRoles, Department, JobTitle) by AccountObjectId
+    | project AccountObjectId, AssignedRoles, Department, JobTitle;
+// Main pipeline - one row per identity, audience and source address, scored on positive evidence only
+ClientSignIns
+| where TimeGenerated > ago(DetectionWindow)
+| where ResourceIdentity !in (DirectoryResources)
+| where UserPrincipalName !in~ (TrustedIdentities)
+| summarize StartTime = min(TimeGenerated), EndTime = max(TimeGenerated), Events = count(),
+    arg_max(TimeGenerated, UserDisplayName, UserType, UserAgent, ResourceDisplayName, RiskLevelDuringSignIn, RiskState, SourceTable)
+    by UserId, UserPrincipalName, ResourceIdentity, IPAddress
+| join kind=leftouter (BaselineUsers) on UserId
+| join kind=leftouter (IdentitySnapshot) on $left.UserId == $right.AccountObjectId
+| lookup kind=leftouter (SensitiveResources) on ResourceIdentity
+| extend IsGuest = UserType =~ "Guest" or UserPrincipalName contains "#EXT#"
+| extend S_NonDirectory = W_NonDirectoryAccess
+| extend S_NewUser = iff(HasHistory > 0 and isnull(SeenBefore), W_NewUserForClient, 0)
+| extend S_Sensitive = iff(isnotempty(ResourceCategory), W_SensitiveResource, 0)
+| extend S_HighRisk = iff(RiskLevelDuringSignIn =~ "high", W_HighRiskSignIn, 0)
+| extend S_MediumRisk = iff(RiskLevelDuringSignIn =~ "medium", W_MediumRiskSignIn, 0)
+| extend S_Guest = iff(IsGuest, W_GuestUser, 0)
+| extend S_Privileged = iff(array_length(set_difference(todynamic(AssignedRoles), dynamic([""]))) > 0, W_PrivilegedUser, 0)
+| extend RiskScore = S_NonDirectory + S_NewUser + S_Sensitive + S_HighRisk + S_MediumRisk + S_Guest + S_Privileged
+| where RiskScore >= FireThreshold
+| extend Risk_1 = "Retired directory client reached a non-directory API"
+| extend Risk_2 = iff(S_NewUser > 0, "First use of this client by this identity in the baseline window", "")
+| extend Risk_3 = iff(S_Sensitive > 0, strcat("Sensitive resource: ", ResourceCategory), "")
+| extend Risk_4 = iff(S_HighRisk > 0, "Identity Protection high risk sign in", "")
+| extend Risk_5 = iff(S_MediumRisk > 0, "Identity Protection medium risk sign in", "")
+| extend Risk_6 = iff(S_Guest > 0, "Guest identity", "")
+| extend Risk_7 = iff(S_Privileged > 0, strcat("Identity holds directory roles: ", tostring(AssignedRoles)), "")
+| extend RiskIndicators = trim(@"\s\|\s*$", strcat(
+    iff(isnotempty(Risk_1), strcat(Risk_1, " | "), ""),
+    iff(isnotempty(Risk_2), strcat(Risk_2, " | "), ""),
+    iff(isnotempty(Risk_3), strcat(Risk_3, " | "), ""),
+    iff(isnotempty(Risk_4), strcat(Risk_4, " | "), ""),
+    iff(isnotempty(Risk_5), strcat(Risk_5, " | "), ""),
+    iff(isnotempty(Risk_6), strcat(Risk_6, " | "), ""),
+    iff(isnotempty(Risk_7), strcat(Risk_7, " | "), "")))
+| extend GuestHomeDomain = iff(IsGuest, extract(@"_([^_]+)#EXT#", 1, UserPrincipalName), "")
+| extend ResourceName = iff(isnotempty(ResourceDisplayName), ResourceDisplayName, ResourceIdentity)
+| extend Name = tostring(split(UserPrincipalName, "@", 0)[0])
+| extend UPNSuffix = tostring(split(UserPrincipalName, "@", 1)[0])
+| project StartTime, EndTime, Events, UserPrincipalName, UserDisplayName, UserId, Name, UPNSuffix,
+    IPAddress, UserAgent, ResourceName, ResourceIdentity, ResourceCategory,
+    RiskLevel = RiskLevelDuringSignIn, RiskState, GuestHomeDomain, Department, JobTitle,
+    DirectoryRoles = tostring(AssignedRoles), SourceTable, RiskScore, RiskIndicators
+| sort by RiskScore desc, EndTime desc

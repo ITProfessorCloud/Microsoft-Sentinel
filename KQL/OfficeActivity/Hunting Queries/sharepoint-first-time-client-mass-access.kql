@@ -1,0 +1,226 @@
+// =====================================================================
+// SharePoint Mass File Access From a First-Time Client
+// =====================================================================
+// Description : Detects an account moving SharePoint or OneDrive documents through a client family it has not used
+//               in the preceding 14 days, where the volume, the client type, the site spread or the directory state
+//               make the activity worth an investigation. Client strings are normalised to a version free family so
+//               browser and Office updates do not register as new clients, and novelty is only trusted for accounts
+//               with established history, so an empty or broken baseline degrades the rule to silence rather than to
+//               a flood.
+// Type        : Detection
+//
+// Tables      : OfficeActivity, IdentityInfo
+// Connectors  : Office 365 (SharePoint); Microsoft Sentinel UEBA for IdentityInfo
+// License     : Office 365 E3 or above for the audit data. IdentityInfo requires UEBA to be enabled, Entra ID P1
+//               minimum. Without IdentityInfo the disabled, guest and privileged signals go silent and the rule
+//               continues on client and volume signals
+//
+// Tuning      : - Query period must be P14D. The 14d client and site baseline only resolves if the rule itself looks
+//                 back that far.
+//               - DetectionWindow must equal the run frequency. Both are 1 day as shipped. Change one and you must
+//                 change the other.
+//               - IngestionLag (12h) must be at least the worst OfficeActivity ingestion delay in the tenant.
+//                 Measure with extend Lag = ingestion_time() - TimeGenerated and take P99. Set too low, late events
+//                 are dropped permanently.
+//               - MinFileCount (25) is the floor for a row to be scored. Raise it to cut volume, lower it to catch
+//                 slower retrieval.
+//               - BulkFileCount (500) is the only signal that fires on its own. Set it above the largest legitimate
+//                 single day browser download in your own data.
+//               - RolloutUsers (10) mutes the client novelty weights when many accounts adopt the same new client in
+//                 one window. Raise it in large tenants.
+//
+// Known FPs   : - Browser and Office version upgrades. Handled by the ClientFamily normaliser, which strips digit
+//                 runs before comparison, so Chrome 139 and Chrome 140 are one family.
+//               - Content migration tooling such as ShareGate or Mover run under a dedicated account. The account
+//                 has no 14 day baseline on day one so it is dropped, and by day two the tool client sits in its own
+//                 history. Exposure is at most one run.
+//               - Sanctioned bulk clients deployed to many accounts at once, for example a backup agent. Handled by
+//                 the rollout suppression, which zeroes the client and rare weights and demotes bulk volume when
+//                 RolloutUsers accounts or more adopt the same client in one window.
+//               - Guests opening a shared library from a personal browser. Scores 30 and stays silent unless the
+//                 client is also unrecognised and the volume is high.
+//               - A disabled account whose tokens have not yet expired. Sync operations are out of scope and the
+//                 disabled signal is worth 60, below the threshold, so it never fires on its own.
+//
+// Author      : Bartosz Wysocki | https://www.itprofessor.cloud
+// Version     : 1.0 | 2026-08-14
+// =====================================================================
+let DetectionWindow    = 1d;
+// Real ingestion delay of OfficeActivity; widens sight, never firing
+let IngestionLag       = 12h;
+// How far back client and site history is built
+let BaselineWindow     = 14d;
+// How far back directory context is read
+let IdentityLookback   = 7d;
+// Distinct files an account must touch through the new client to be scored
+let MinFileCount       = 25;
+// Distinct files that count as a high volume day
+let HighFileCount      = 100;
+// Distinct files that count as bulk retrieval
+let BulkFileCount      = 500;
+// History an account needs before an absent client family means anything
+let MinBaselineEvents  = 50;
+// Accounts a client family may already cover and still count as rare
+let RareClientUsers    = 3;
+// New adopters in one window above which a client is treated as a rollout
+let RolloutUsers       = 10;
+// Sites with no account history before the spread signal counts
+let NewSiteThreshold   = 3;
+// Score at which a row becomes an incident
+let FireThreshold      = 100;
+// Scoring: bulk retrieval fires alone, every other signal only stacks
+let W_ScriptedClient   = 45;
+let W_UnknownClient    = 25;
+let W_RareClient       = 35;
+let W_VolumeBulk       = 100;
+let W_VolumeHigh       = 40;
+let W_NewSiteSpread    = 25;
+let W_DisabledAccount  = 60;
+let W_GuestAccount     = 30;
+let W_PrivilegedRole   = 25;
+// Operations in scope; sync operations belong to a companion rule
+let FileOperations     = dynamic(["FileDownloaded", "FileUploaded"]);
+// SharePoint records its own service activity under these names
+let SystemAccounts     = dynamic(["app@sharepoint", "system"]);
+// Client strings that identify scripted or library based access
+let ScriptedPattern    = "(python|urllib|requests|curl|wget|libwww|go-http|okhttp|java/|httpclient|axios|node-fetch|httpx|aiohttp|powershell|restsharp|rclone|postman|insomnia|msal)";
+// Client strings that identify a browser or a Microsoft first party client
+let KnownClientPattern = "(mozilla|applewebkit|gecko|chrome|safari|edg|firefox|opera|microsoft office|skydrivesync|onedrive|sharepoint|outlook|teams|excel|word|powerpoint|onenote)";
+// Strips version numbers so a browser update does not read as a new client
+let ClientFamily = (ua:string) {
+    trim(" +", replace_regex(replace_regex(tolower(ua), "[0-9]+", ""), "[. _]+", " "))
+};
+// Widest event age the seed may look at
+let SeedWindow = DetectionWindow + IngestionLag;
+// Client and site history, ending before the seed can see anything
+let BaselineGrain = materialize(
+    OfficeActivity
+    | where TimeGenerated between (ago(BaselineWindow) .. ago(SeedWindow))
+    | where RecordType == "SharePointFileOperation"
+    | where Operation in (FileOperations)
+    | where isnotempty(UserAgent)
+    | where isnotempty(UserId)
+    | extend UserId = tolower(UserId)
+    | where UserId !in (SystemAccounts)
+    | extend ClientId = ClientFamily(UserAgent)
+    | summarize BaselineEvents = count() by UserId, ClientId, Site_Url
+);
+// Client families each account has already used
+let KnownClients = BaselineGrain
+    | distinct UserId, ClientId;
+// Sites each account has already touched
+let KnownSites = BaselineGrain
+    | distinct UserId, Site_Url;
+// How many accounts each client family already covers across the tenant
+let ClientReach = BaselineGrain
+    | summarize BaselineUsers = dcount(UserId) by ClientId;
+// Accounts with enough history for a first time client to mean anything
+let BaselinedUsers = BaselineGrain
+    | summarize UserBaselineEvents = sum(BaselineEvents) by UserId
+    | where UserBaselineEvents >= MinBaselineEvents;
+// Directory context; without UEBA these signals go silent, never wrong
+let Identity = IdentityInfo
+    | where TimeGenerated >= ago(IdentityLookback)
+    | where isnotempty(AccountUPN)
+    | extend UserId = tolower(AccountUPN)
+    | summarize arg_max(TimeGenerated, AccountDisplayName, JobTitle, Department, Manager,
+                        IsAccountEnabled, AssignedRoles, UserType) by UserId
+    | project UserId, AccountDisplayName, JobTitle, Department, Manager,
+              IsDisabled   = isnotnull(IsAccountEnabled) and IsAccountEnabled == false,
+              IsDirGuest   = UserType =~ "Guest",
+              IsPrivileged = coalesce(array_length(todynamic(AssignedRoles)), 0) > 0;
+// Accounts using a client family they have no history with
+let Candidates = materialize(
+    OfficeActivity
+    | extend IngestedAt = ingestion_time()
+    | where TimeGenerated >= ago(SeedWindow)
+    | where IngestedAt >= ago(DetectionWindow)
+    | where RecordType == "SharePointFileOperation"
+    | where Operation in (FileOperations)
+    | where isnotempty(UserAgent)
+    | where isnotempty(UserId)
+    | extend UserId = tolower(UserId)
+    | where UserId !in (SystemAccounts)
+    | extend ClientId = ClientFamily(UserAgent)
+    | project TimeGenerated, UserId, ClientId, UserAgent, Operation, Site_Url,
+              OfficeObjectId, ClientIP, OfficeWorkload
+    | lookup kind=leftouter (KnownSites | extend SiteKnown = true) on UserId, Site_Url
+    | extend SiteKnown = coalesce(SiteKnown, false)
+    | summarize
+        StartTime     = min(TimeGenerated),
+        EndTime       = max(TimeGenerated),
+        FileCount     = dcount(OfficeObjectId),
+        DownloadCount = countif(Operation == "FileDownloaded"),
+        UploadCount   = countif(Operation == "FileUploaded"),
+        SiteCount     = dcount(Site_Url),
+        NewSiteCount  = dcountif(Site_Url, SiteKnown == false),
+        NewSites      = make_set_if(Site_Url, SiteKnown == false, 5),
+        SourceIPs     = make_set(ClientIP, 5),
+        IPCount       = dcount(ClientIP),
+        RawAgent      = take_any(UserAgent),
+        Workloads     = make_set(OfficeWorkload, 3)
+      by UserId, ClientId
+    | where FileCount >= MinFileCount
+    | lookup kind=inner (BaselinedUsers) on UserId
+    | join kind=leftanti (KnownClients) on UserId, ClientId
+);
+// How many accounts newly adopted each client family inside this window
+let ClientAdoption = Candidates
+    | summarize WindowAdopters = dcount(UserId) by ClientId;
+Candidates
+| lookup kind=leftouter (ClientReach) on ClientId
+| lookup kind=leftouter (ClientAdoption) on ClientId
+| lookup kind=leftouter (Identity) on UserId
+| extend BaselineUsers  = coalesce(BaselineUsers, 0)
+| extend WindowAdopters = coalesce(WindowAdopters, 1)
+| extend IsRollout      = WindowAdopters >= RolloutUsers
+| extend IsScripted     = ClientId matches regex ScriptedPattern
+| extend IsKnownClient  = ClientId matches regex KnownClientPattern
+| extend IsRareClient   = BaselineUsers < RareClientUsers and not(IsRollout)
+| extend IsGuest        = coalesce(IsDirGuest, false) or UserId contains "#ext#"
+| extend IsDisabled     = coalesce(IsDisabled, false)
+| extend IsPrivileged   = coalesce(IsPrivileged, false)
+| extend ClientWeight   = case(IsRollout, 0,
+                               IsScripted, W_ScriptedClient,
+                               not(IsKnownClient), W_UnknownClient,
+                               0)
+| extend VolumeWeight   = case(FileCount >= BulkFileCount and not(IsRollout), W_VolumeBulk,
+                               FileCount >= HighFileCount, W_VolumeHigh,
+                               0)
+| extend RiskScore = ClientWeight + VolumeWeight
+    + iff(IsRareClient, W_RareClient, 0)
+    + iff(NewSiteCount >= NewSiteThreshold, W_NewSiteSpread, 0)
+    + iff(IsDisabled, W_DisabledAccount, 0)
+    + iff(IsGuest, W_GuestAccount, 0)
+    + iff(IsPrivileged, W_PrivilegedRole, 0)
+| where RiskScore >= FireThreshold
+| extend Risk_1 = iff(ClientWeight == W_ScriptedClient, strcat("Scripted client: ", ClientId), "")
+| extend Risk_2 = iff(ClientWeight == W_UnknownClient, strcat("Unrecognised client: ", ClientId), "")
+| extend Risk_3 = iff(IsRareClient, strcat("Client rare in tenant (", tostring(BaselineUsers), " prior accounts)"), "")
+| extend Risk_4 = case(VolumeWeight == W_VolumeBulk, strcat("Bulk retrieval: ", tostring(FileCount), " files"),
+                       VolumeWeight == W_VolumeHigh, strcat("High volume: ", tostring(FileCount), " files"),
+                       "")
+| extend Risk_5 = iff(NewSiteCount >= NewSiteThreshold, strcat("Reached ", tostring(NewSiteCount), " sites with no account history"), "")
+| extend Risk_6 = iff(IsDisabled, "Account disabled in the directory", "")
+| extend Risk_7 = iff(IsGuest, "Guest account", "")
+| extend Risk_8 = iff(IsPrivileged, "Account holds a directory role", "")
+| extend RiskIndicators = trim(@"\s\|\s*$", strcat(
+    iff(isnotempty(Risk_1), strcat(Risk_1, " | "), ""),
+    iff(isnotempty(Risk_2), strcat(Risk_2, " | "), ""),
+    iff(isnotempty(Risk_3), strcat(Risk_3, " | "), ""),
+    iff(isnotempty(Risk_4), strcat(Risk_4, " | "), ""),
+    iff(isnotempty(Risk_5), strcat(Risk_5, " | "), ""),
+    iff(isnotempty(Risk_6), strcat(Risk_6, " | "), ""),
+    iff(isnotempty(Risk_7), strcat(Risk_7, " | "), ""),
+    iff(isnotempty(Risk_8), strcat(Risk_8, " | "), "")
+))
+| extend GuestName        = extract("^(.+)_[^_]+#ext#", 1, UserId)
+| extend GuestDomain      = extract("_([^_]+)#ext#", 1, UserId)
+| extend AccountName      = iff(isnotempty(GuestName), GuestName, tostring(split(UserId, "@", 0)[0]))
+| extend AccountUPNSuffix = iff(isnotempty(GuestDomain), GuestDomain, tostring(split(UserId, "@", 1)[0]))
+| extend PrimaryIP        = tostring(SourceIPs[0])
+| project StartTime, EndTime, RiskScore, RiskIndicators, UserId, AccountName, AccountUPNSuffix,
+          AccountDisplayName, JobTitle, Department, Manager, ClientId, RawAgent,
+          FileCount, DownloadCount, UploadCount, SiteCount, NewSiteCount, NewSites,
+          IPCount, PrimaryIP, SourceIPs, Workloads, BaselineUsers, WindowAdopters, UserBaselineEvents
+| sort by RiskScore desc, EndTime desc

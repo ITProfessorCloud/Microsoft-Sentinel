@@ -1,0 +1,179 @@
+// =====================================================================
+// Mass Cloud Resource Deletion Activity
+// =====================================================================
+// Description : Detects mass deletion of Azure resources using weighted risk scoring instead of a raw event count.
+//               Successful delete operations are deduplicated per operation, then scored on the shapes destruction
+//               takes: backup and recovery deletions, resource lock removal alongside deletions, resource group or
+//               subscription scope deletions, deletion volume above the caller's own 14 day hourly maximum, scope
+//               deletions above the caller's own precedent, spread across resource groups, and callers with no
+//               deletion history at all. An alert fires when the combined score reaches the threshold, so no single
+//               routine operation pages an analyst on its own.
+// Type        : Detection
+//
+// Tables      : AzureActivity, IdentityInfo
+// Connectors  : Azure Activity (stream the activity log from every monitored subscription); UEBA for IdentityInfo
+// License     : Microsoft Sentinel. UEBA adds IdentityInfo enrichment; without it the enrichment columns return
+//               empty and scoring is unchanged
+//
+// Tuning      : - Query period must be P14D - the 14d baselines and the history guard only resolve if the rule looks
+//                 back that far.
+//               - DetectionWindow (1h) must equal the rule frequency so every deletion is scored exactly once.
+//               - MinDeleteFloor (10) and NewDeleterFloor (5) are volume gates - raise them in very large estates,
+//                 lower them in small quiet tenants.
+//               - SpikeMultiplier (3) - raise to 5 if steady pipelines still trip after their first baseline forming
+//                 alert.
+//               - ExcludedCallers - add known teardown automation identities sparingly and review the list
+//                 quarterly.
+//
+// Known FPs   : - A new automation identity performing its first large teardown - fires once (no history plus scope
+//                 or volume), afterwards its own history vouches for it; pre-add known identities to ExcludedCallers.
+//               - Planned decommissions - identical telemetry to an attack by design; close against the change
+//                 record.
+//               - Snapshot rotation and pipeline churn - absorbed by the per caller hourly baseline, deliberately
+//                 not excluded by resource type.
+//
+// Author      : Bartosz Wysocki | https://www.itprofessor.cloud
+// Version     : 1.0 | 2026-07-10
+// =====================================================================
+let DetectionWindow = 1h;            // scoring window, keep equal to the rule frequency so events are scored once
+let BaselineWindow = 14d;            // per caller deletion history, equals the rule query period
+let MinDeleteFloor = 10;             // deletions in the window before the volume signal can score
+let NewDeleterFloor = 5;             // deletions before a caller with no history can score
+let SpikeMultiplier = 3;             // window count must exceed the caller's own hourly maximum by this factor
+let ScopeSpikeFloor = 2;             // scope level deletions before the mass scope signal can score
+let RgSpreadFloor = 3;               // distinct resource groups before the spread signal scores
+let IdentityLookback = 14d;          // IdentityInfo enrichment window
+let ExcludedCallers = dynamic([]);   // known teardown automation, add sparingly and review quarterly
+// ===== Scoring weights, FireThreshold is the alert gate =====
+let W_RecoveryOps = 4;               // backup and recovery deletions
+let W_NoHistory = 3;                 // first deletion activity seen for this caller in 14 days
+let W_LockRemoval = 3;               // resource locks removed alongside other deletions
+let W_ScopeSpike = 3;                // scope level deletions above the caller's own precedent
+let W_VolumeSpike = 2;               // deletion volume far above the caller's own history
+let W_ScopeLevel = 2;                // any resource group or subscription scope deletion
+let W_RgSpread = 1;                  // deletions across several resource groups
+let FireThreshold = 5;
+// ===== Operation classes =====
+let RecoveryOps = dynamic([
+    "microsoft.recoveryservices/vaults/delete",
+    "microsoft.recoveryservices/vaults/backupfabrics/protectioncontainers/protecteditems/delete",
+    "microsoft.recoveryservices/vaults/backuppolicies/delete",
+    "microsoft.dataprotection/backupvaults/delete",
+    "microsoft.dataprotection/backupvaults/backupinstances/delete",
+    "microsoft.compute/restorepointcollections/delete"
+]);
+let NoiseOps = dynamic([
+    "microsoft.resources/deployments/delete"    // deployment history objects, metadata rather than resources
+]);
+let RgScopeOp = "microsoft.resources/subscriptions/resourcegroups/delete";
+let SubCancelPrefix = "microsoft.subscription/cancel";
+let LockOp = "microsoft.authorization/locks/delete";
+// The no history signal only scores when the table holds a full baseline, a thin table degrades to silence
+let HistoryOk = toscalar(
+    AzureActivity
+    | where TimeGenerated > ago(BaselineWindow)
+    | summarize OldestRecord = min(TimeGenerated)
+    | project tobool(OldestRecord < ago(BaselineWindow - 1d))
+);
+// Successful deletions only, one row per operation, shared by the baseline and the detection window
+let Deletes = materialize(
+    AzureActivity
+    | where TimeGenerated > ago(BaselineWindow)
+    | where ActivityStatusValue in~ ("Success", "Succeeded")
+    | extend Operation = tolower(OperationNameValue)
+    | where Operation endswith "/delete" or Operation startswith SubCancelPrefix
+    | where Operation !in (NoiseOps)
+    | where isnotempty(Caller) and Caller !in~ (ExcludedCallers)
+    | extend IsRecoveryOp = Operation in (RecoveryOps)
+    | extend IsScopeOp = Operation == RgScopeOp or Operation startswith SubCancelPrefix
+    | extend IsLockOp = Operation == LockOp
+    | extend ResourceGroup = tostring(extract(@"/resourcegroups/([^/]+)", 1, tolower(_ResourceId)))
+    | project TimeGenerated, Caller, CallerIpAddress, Operation, IsRecoveryOp, IsScopeOp, IsLockOp,
+        ResourceGroup, SubscriptionId, CorrelationId, _ResourceId
+);
+// Per caller history taken before the detection window, the events being scored are never in their own baseline
+let Baseline = Deletes
+    | where TimeGenerated <= ago(DetectionWindow)
+    | summarize
+        HourlyCount = dcount(CorrelationId),
+        HourlyScope = dcountif(CorrelationId, IsScopeOp)
+        by Caller, bin(TimeGenerated, 1h)
+    | summarize
+        BaselineMaxHourly = max(HourlyCount),
+        BaselineMaxScope = max(HourlyScope),
+        BaselineTotal = sum(HourlyCount)
+        by Caller;
+Deletes
+| where TimeGenerated > ago(DetectionWindow)
+| summarize
+    DeleteCount = dcount(CorrelationId),
+    RecoveryDeletes = dcountif(CorrelationId, IsRecoveryOp),
+    LockDeletes = dcountif(CorrelationId, IsLockOp),
+    ScopeDeletes = dcountif(CorrelationId, IsScopeOp),
+    RgCount = dcountif(ResourceGroup, isnotempty(ResourceGroup)),
+    SubCount = dcount(SubscriptionId),
+    DeletedOperations = make_set(Operation, 50),
+    DeletedResources = make_set(_ResourceId, 50),
+    SourceIps = make_set(CallerIpAddress, 10),
+    StartTime = min(TimeGenerated),
+    EndTime = max(TimeGenerated)
+    by Caller
+| join kind=leftouter (Baseline) on Caller
+| extend
+    BaselineMaxHourly = coalesce(BaselineMaxHourly, 0),
+    BaselineMaxScope = coalesce(BaselineMaxScope, 0),
+    BaselineTotal = coalesce(BaselineTotal, 0)
+| extend
+    VolumeSpike = DeleteCount >= MinDeleteFloor and BaselineMaxHourly > 0 and DeleteCount > SpikeMultiplier * BaselineMaxHourly,
+    NoHistory = HistoryOk and BaselineTotal == 0 and DeleteCount >= NewDeleterFloor,
+    RecoveryHit = RecoveryDeletes > 0,
+    LockHit = LockDeletes > 0 and DeleteCount > LockDeletes,
+    ScopeSpike = ScopeDeletes >= ScopeSpikeFloor and ScopeDeletes > SpikeMultiplier * BaselineMaxScope,
+    ScopeHit = ScopeDeletes > 0,
+    RgSpreadHit = RgCount >= RgSpreadFloor
+| extend RiskScore =
+    iff(RecoveryHit, W_RecoveryOps, 0)
+    + iff(NoHistory, W_NoHistory, 0)
+    + iff(LockHit, W_LockRemoval, 0)
+    + iff(ScopeSpike, W_ScopeSpike, 0)
+    + iff(VolumeSpike, W_VolumeSpike, 0)
+    + iff(ScopeHit, W_ScopeLevel, 0)
+    + iff(RgSpreadHit, W_RgSpread, 0)
+| where RiskScore >= FireThreshold
+| extend
+    Risk_1 = iff(RecoveryHit, strcat("Backup and recovery deletions: ", RecoveryDeletes), ""),
+    Risk_2 = iff(NoHistory, "First deletion activity for this caller in 14 days", ""),
+    Risk_3 = iff(LockHit, strcat("Resource locks removed alongside deletions: ", LockDeletes), ""),
+    Risk_4 = iff(ScopeSpike, strcat("Mass scope deletion: ", ScopeDeletes, " resource group or subscription level deletions vs hourly maximum of ", BaselineMaxScope), iff(ScopeHit, strcat("Scope level deletions: ", ScopeDeletes), "")),
+    Risk_5 = iff(VolumeSpike, strcat("Volume spike: ", DeleteCount, " deletions vs hourly maximum of ", BaselineMaxHourly), ""),
+    Risk_6 = iff(RgSpreadHit, strcat("Spread across ", RgCount, " resource groups"), "")
+| extend RiskIndicators = trim(@"\s\|\s*$", strcat(
+    iff(isnotempty(Risk_1), strcat(Risk_1, " | "), ""),
+    iff(isnotempty(Risk_2), strcat(Risk_2, " | "), ""),
+    iff(isnotempty(Risk_3), strcat(Risk_3, " | "), ""),
+    iff(isnotempty(Risk_4), strcat(Risk_4, " | "), ""),
+    iff(isnotempty(Risk_5), strcat(Risk_5, " | "), ""),
+    iff(isnotempty(Risk_6), strcat(Risk_6, " | "), "")
+))
+// IdentityInfo enrichment, the isfuzzy union keeps the rule alive when UEBA is not enabled
+| join kind=leftouter (
+    union isfuzzy=true
+        (datatable(AccountUPN: string, AccountDisplayName: string, Department: string, JobTitle: string, AssignedRoles: dynamic)[]),
+        (IdentityInfo
+        | where TimeGenerated > ago(IdentityLookback)
+        | summarize arg_max(TimeGenerated, AccountDisplayName, Department, JobTitle, AssignedRoles) by AccountUPN
+        | project AccountUPN, AccountDisplayName, Department, JobTitle, AssignedRoles)
+) on $left.Caller == $right.AccountUPN
+| extend
+    Name = iff(Caller contains "@", tostring(split(Caller, "@", 0)[0]), ""),
+    UPNSuffix = iff(Caller contains "@", tostring(split(Caller, "@", 1)[0]), ""),
+    AadUserId = iff(Caller !contains "@", Caller, ""),
+    SourceIp = tostring(SourceIps[0]),
+    AssignedRoles = tostring(AssignedRoles)
+| project
+    StartTime, EndTime, Caller, Name, UPNSuffix, AadUserId, SourceIp, SourceIps,
+    AccountDisplayName, Department, JobTitle, AssignedRoles,
+    DeleteCount, BaselineMaxHourly, BaselineMaxScope, RecoveryDeletes, LockDeletes,
+    ScopeDeletes, RgCount, SubCount, DeletedOperations, DeletedResources,
+    RiskScore, RiskIndicators
+| sort by RiskScore desc, EndTime desc
