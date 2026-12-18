@@ -1,41 +1,42 @@
 // =====================================================================
 // Azure RBAC Role Assignment - Composite Risk
 // =====================================================================
-// Description : Scores every completed Azure RBAC role assignment on five axes: which role, at which scope, landing
-//               on whom, issued by whom, and from where. Weighted signals replace the original volume threshold so a
-//               single high value grant alerts on its own, while pipeline and onboarding noise stays below the gate.
-//               Custom roles are scored rather than discarded, and the caller network baseline excludes the
-//               detection window so events cannot baseline themselves.
+// Description : Scores every completed Azure RBAC role assignment on
+//               which role, at which scope, to whom, by whom and from
+//               where; weighted signals replace the original volume
+//               threshold so one high value grant alerts alone, while
+//               pipeline, PIM and onboarding noise scores below the gate.
 // Type        : Detection
 //
 // Tables      : AzureActivity, IdentityInfo
-// Connectors  : Azure Activity (export via Azure Policy assigned diagnostic settings recommended); UEBA (Behavior
-//               Analytics) populates IdentityInfo
-// License     : Microsoft Sentinel. AzureActivity ingestion is free. UEBA must be enabled for IdentityInfo; without
-//               it the guest and fresh grantee signals degrade to silence while every other signal keeps working
+// Connectors  : Azure Activity (policy assigned diagnostic settings
+//               recommended); UEBA (Behavior Analytics) for IdentityInfo
+// License     : Microsoft Sentinel; AzureActivity ingestion is free;
+//               UEBA required for IdentityInfo (guest and fresh grantee
+//               signals degrade to silence without it)
 //
-// Tuning      : - Query period must be P14D - the 14d caller network baseline only resolves if the rule looks back
-//                 that far.
-//               - TrustedCallers: run the query for 14 days without the score gate and summarise by Caller, then add
-//                 the PIM provisioning identity and the pipeline identities you can vouch for. Observe them, do not
-//                 guess them.
-//               - FireThreshold defaults to 5. Lower it to 4 in tenants where resource group level control plane
-//                 grants are rare, to surface Owner or User Access Administrator at resource group scope.
-//               - Extend the RoleTiers datatable with the role ids that are crown jewels in your estate. Unlisted
-//                 roles only score at subscription scope or higher.
-//               - Reduce W_GuestGrantee in B2B heavy tenants rather than disabling the rule. FreshAccountDays
-//                 defaults to 7d.
+// Tuning      : - Set the rule query period to P14D; the 14d caller
+//                 network baseline only resolves if the rule itself
+//                 looks back that far
+//               - TrustedCallers - vetted assigners; observe 14 days of
+//                 output, then add the PIM provisioning identity and
+//                 pipeline identities you can vouch for
+//               - FireThreshold - 5 by default; lower to 4 where resource
+//                 group level control plane grants are rare
+//               - RoleTiers - extend with role ids that matter locally
+//               - W_GuestGrantee / FreshAccountDays - tune for B2B heavy
+//                 tenants and onboarding cadence
 //
-// Known FPs   : - PIM activations - materialise as assignment writes by the PIM provisioning identity; exclude it
-//                 via TrustedCallers after observing it, and rely on the PIM approval trail for that path.
-//               - Infrastructure pipelines - typically grant at resource group scope, which carries no scope weight,
-//                 from rotating agent IPs, which the network signal ignores for non human callers; Contributor at
-//                 subscription scope scores 4 and stays silent.
-//               - Onboarding waves - a fresh grantee alone scores 2 and needs a privileged role or a broad scope on
-//                 top before alerting.
+// Known FPs   : - PIM activations - assignment writes by the PIM
+//                 provisioning identity; exclude via TrustedCallers
+//               - IaC pipelines - resource group scope carries no scope
+//                 weight and IP novelty applies to human callers only
+//               - Onboarding - a fresh grantee alone scores 2 and cannot
+//                 fire without a privileged role or broad scope on top
 //
 // Author      : Bartosz Wysocki | https://www.itprofessor.cloud
-// Version     : 1.0 | 2026-07-10
+// Version     : 1.1 | 2026-12-17 (custom roles that can assign roles score as control plane;
+//               tenant root scope recognised)
 // =====================================================================
 let DetectionWindow = 1d;          // rule runs daily; only events inside the last run interval are scored
 let BaselineWindow = 14d;          // depth of caller network history; must equal the rule query period
@@ -63,6 +64,23 @@ let RoleTiers = datatable(RoleId: string, RoleName: string, RoleTier: string) [
     "fb1c8493-542b-48eb-b624-b4c8fea62acd", "Security Admin", "HighImpact",
     "b7e6dc6d-f1e8-4753-8033-0f276bb0955b", "Storage Blob Data Owner", "HighImpact"
 ];
+// Lookup - custom roles created or changed in the baseline window whose actions can mint role
+// assignments (roleAssignments/write, Microsoft.Authorization/*, or *); they score as control plane
+let CustomControlPlaneRoles = AzureActivity
+    | where TimeGenerated > ago(BaselineWindow)
+    | where OperationNameValue =~ "microsoft.authorization/roledefinitions/write"
+    | where Properties has "requestbody"
+    | extend RoleBody = parse_json(tostring(parse_json(Properties).requestbody))
+    | extend Perms = tolower(tostring(coalesce(RoleBody.properties.permissions, RoleBody.Properties.Permissions)))
+    | where Perms contains "microsoft.authorization/roleassignments/write"
+         or Perms contains "microsoft.authorization/*"
+         or Perms contains "\"*\""
+    | extend RoleId = tolower(tostring(split(_ResourceId, "/")[-1]))
+    | summarize CustomRoleName = take_any(tostring(coalesce(RoleBody.properties.roleName, RoleBody.Properties.RoleName)))
+      by RoleId
+    | project RoleId, RoleName = strcat("Custom: ", CustomRoleName), RoleTier = "ControlPlane";
+let AllRoleTiers = union RoleTiers, CustomControlPlaneRoles
+    | summarize take_any(RoleName, RoleTier) by RoleId;
 // Helper - reduce an IPv4 address to its /24 prefix so ISP churn inside one network does not read as novelty
 let IpPrefix = (ip: string) {
     iff(ip contains ".", strcat_array(array_slice(split(ip, "."), 0, 2), "."), ip)
@@ -102,6 +120,8 @@ AzureActivity
 | extend RoleDefinitionPath = tostring(coalesce(Body.Properties.RoleDefinitionId, Body.properties.roleDefinitionId))
 | extend Scope = tolower(tostring(coalesce(Body.Properties.Scope, Body.properties.scope, split(AssignmentPath, "/providers/microsoft.authorization/roleassignments/")[0])))
 | extend RoleId = tolower(tostring(split(RoleDefinitionPath, "/")[-1]))
+// an assignment at tenant root ("/") leaves nothing in front of /providers/... after the split
+| extend Scope = iff(isempty(Scope) and AssignmentPath startswith "/providers/microsoft.authorization/roleassignments/", "/", Scope)
 | where isnotempty(PrincipalId) and isnotempty(RoleId)
 | extend CallerObjectId = tolower(tostring(parse_json(CallerClaims)["http://schemas.microsoft.com/identity/claims/objectidentifier"]))
 | extend CallerIpPrefix = IpPrefix(CallerIpAddress)
@@ -110,7 +130,7 @@ AzureActivity
     Scope matches regex @"^/subscriptions/[0-9a-f-]+$", "Subscription",
     Scope has_cs "resourcegroups" and not(Scope has_cs "providers"), "ResourceGroup",
     "Resource")
-| lookup kind=leftouter (RoleTiers) on RoleId
+| lookup kind=leftouter (AllRoleTiers) on RoleId
 | join kind=leftouter (IdentitySnapshot) on $left.PrincipalId == $right.AccountObjectId
 | join kind=leftouter (CallerNetworkHistory) on Caller
 | extend S_RootScope = iff(ScopeTier == "TenantRootOrMG", W_RootScope, 0)

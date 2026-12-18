@@ -1,36 +1,30 @@
 // =====================================================================
 // Suspicious Resource Deployment - Azure Activity
 // =====================================================================
-// Description : Detects suspicious Azure control-plane deployments from AzureActivity. Rarity is keyed on the caller
-//               and the operation, never the caller's source IP, which removes roaming-admin and CI/CD false
-//               positives. A 14-day success-only baseline records which callers deploy and which operations each
-//               caller has performed. The rule then fires on a caller new to the control plane (service principal,
-//               or a burst of distinct resources) or on any caller performing a watched high-value operation that is
-//               new for them. A weighted RiskIndicators field summarises why each caller surfaced.
+// Description : Detects suspicious Azure control-plane deployments. Rarity is keyed on the
+//               caller and the operation, never the caller's IP, which removes the roaming-admin
+//               and CI/CD false positives. Routine deployers are suppressed; the rule fires on a
+//               caller new to the control plane or any caller performing a high-value operation
+//               that is new for them.
 // Type        : Detection
 //
 // Tables      : AzureActivity
-// Connectors  : Azure Activity (one diagnostic-settings export per subscription in scope)
+// Connectors  : Azure Activity (one per subscription in scope)
 // License     : Microsoft Sentinel
 //
-// Tuning      : - szOperationNames - the watched control-plane operation set; tune to your environment.
-//               - HighValueOps - the escalation / execution / persistence subset that fires on new-for-caller alone.
-//               - ExcludedCallers - known IaC / automation identities that deploy by design (UPN or SP object id).
-//               - BurstThreshold - distinct resources one caller touches in the window that count as a scripted
-//                 spree.
-//               - DetectionWindow / BaselineWindow - align DetectionWindow to run frequency; BaselineWindow drives
-//                 the query period.
-//               - Keep the rule query period at P14D - the 14-day baseline lookups only resolve if the rule itself
-//                 looks back that far.
+// Tuning      : - szOperationNames - the watched operation set; tune to your environment
+//               - HighValueOps - the escalation / execution / persistence subset that fires on new-for-caller
+//               - ExcludedCallers - known IaC / automation identities that deploy by design
+//               - BurstThreshold - distinct resources by one caller in the window that count as a spree
+//               - DetectionWindow / BaselineWindow - align to run frequency and AzureActivity ingestion latency
 //
-// Known FPs   : - IaC pipelines / platform automation - already in the caller baseline, suppressed unless a
-//                 high-value op is new for them; add to ExcludedCallers if still noisy.
-//               - New hires running their first deployment - the new-caller path requires a service principal or a
-//                 resource burst, so a single interactive write does not fire.
-//               - Routine VM / deployment writes by established callers - no longer alert on their own.
+// Known FPs   : - IaC pipelines / platform automation - in the caller baseline, suppressed unless high-value
+//               - New hires running their first deployment - new-caller path requires SP or a resource burst
+//               - Routine VM / deployment writes by established callers - no longer alert on their own
 //
 // Author      : Bartosz Wysocki | https://www.itprofessor.cloud
-// Version     : 1.0 | 2026-06-17
+// Version     : 1.1 | 2026-12-17 (case-insensitive baselines, control-plane-wide caller baseline,
+//               GUID-only service principal test, dynamic severity)
 // =====================================================================
 let DetectionWindow = 1h;
 let BaselineWindow = 14d;
@@ -62,16 +56,25 @@ let HighValueOps = dynamic([
 "Microsoft.Automation/automationAccounts/runbooks/write",
 "Microsoft.ManagedIdentity/userAssignedIdentities/write"
 ]);
+// Qualifying control-plane writes in a window
 let Activity = (windowStart:datetime, windowEnd:datetime) {
     AzureActivity
     | where TimeGenerated between (windowStart .. windowEnd)
     | where OperationNameValue in~ (szOperationNames)
     | where isnotempty(Caller)
+    // AzureActivity mixes upper and mixed case in OperationNameValue; normalise before any join
+    | extend OperationNameValue = tolower(OperationNameValue), Caller = tolower(Caller)
 };
+// 14-day baseline (successful only): who deploys, and which ops each caller has performed
 let BaselineActivity = materialize(
     Activity(ago(BaselineWindow), ago(DetectionWindow))
     | where ActivityStatusValue in~ ("Success", "Succeeded"));
-let CallerBaseline = BaselineActivity | distinct Caller | extend SeenCaller = true;
+// "New caller" means new to the whole control plane, not just to the watched operations
+let CallerBaseline = AzureActivity
+    | where TimeGenerated between (ago(BaselineWindow) .. ago(DetectionWindow))
+    | where ActivityStatusValue in~ ("Success", "Succeeded") and isnotempty(Caller)
+    | distinct Caller = tolower(Caller)
+    | extend SeenCaller = true;
 let CallerOpBaseline = BaselineActivity | distinct Caller, OperationNameValue | extend SeenOp = true;
 Activity(ago(DetectionWindow), now())
 | where Caller !in~ (ExcludedCallers)
@@ -99,7 +102,9 @@ Activity(ago(DetectionWindow), now())
 | where SuccessOps > 0
 | join kind=leftouter CallerBaseline on Caller
 | extend IsNewCaller = isnull(SeenCaller)
-| extend IsServicePrincipal = Caller !has "@"
+// Service principals and managed identities log their object ID; platform callers such as
+// "Microsoft.Advisor" are neither a user nor a service principal
+| extend IsServicePrincipal = Caller matches regex @"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 | where HighValueNewOpCount > 0 or (IsNewCaller and (IsServicePrincipal or DistinctResources >= BurstThreshold))
 | extend Risk_1 = iff(IsNewCaller, "NewCaller", "")
 | extend Risk_2 = iff(HighValueNewOpCount > 0, "HighValueOperation", "")
@@ -117,9 +122,10 @@ Activity(ago(DetectionWindow), now())
 ))
 | extend Name = iif(Caller has "@", tostring(split(Caller, "@", 0)[0]), ""),
          UPNSuffix = iif(Caller has "@", tostring(split(Caller, "@", 1)[0]), ""),
-         AadUserId = iif(Caller !has "@", Caller, "")
+         AadUserId = iif(IsServicePrincipal, Caller, "")
+| extend AlertSeverity = iff(HighValueNewOpCount > 0 or RoleAssignmentOps > 0, "High", "Medium")
 | project
-    StartTime, EndTime, RiskIndicators,
+    StartTime, EndTime, AlertSeverity, RiskIndicators,
     Caller, Name, UPNSuffix, AadUserId, IsServicePrincipal,
     SuccessOps, FailedOps, DistinctResources, RoleAssignmentOps, HighValueNewOpCount,
     HighValueNewOps, Operations, ResourceTypes, ResourceGroups, Resources,

@@ -1,63 +1,62 @@
 // =====================================================================
 // Excessive Logon Failures - Outcome Classified
 // =====================================================================
-// Description : Classifies Windows logon failure activity by what it demands from an analyst instead of alerting on
-//               volume alone. Raw failure counts against internet-facing hosts are background noise that asks for
-//               nothing, so the rule only fires on state changes: a logon success from a source that was failing
-//               against the same account, failures originating inside the network, internet failures reaching a host
-//               with no exposure history, a privileged or valid account under multi-source pressure, and lockouts on
-//               real accounts. A per-account median baseline from the prior 7 days supplies the spike context,
-//               computed independently of the attacker's source so a new attacker IP cannot erase it. Hosts that
-//               took internet-sourced failures on several prior days are treated as known-exposed and their internet
-//               noise is suppressed by design; that volume belongs in a reporting query, not the incident queue.
-//               Every alert carries AlertClass and a per-row Severity so triage starts from the required action.
+// Description : Classifies Windows logon failure activity by what it demands from an
+//               analyst instead of alerting on volume alone. Failure counts against
+//               internet-facing hosts are background noise, so the rule fires on
+//               state changes only: a logon success from a failing source, an
+//               internal origin, internet failures on a host with no exposure
+//               history, a privileged or valid account under multi-source pressure,
+//               and lockouts on real accounts. Known-exposed hosts have their
+//               internet noise suppressed by design; that volume belongs in
+//               reporting, not the incident queue.
 // Type        : Detection
 //
 // Tables      : SecurityEvent, IdentityInfo
-// Connectors  : Security Events via AMA or Windows Security Events; Microsoft Sentinel UEBA (IdentityInfo)
-// License     : Microsoft Sentinel; Windows security event collection. UEBA only enriches (account roles); every
-//               signal reads the event data
+// Connectors  : Security Events via AMA or Windows Security Events (SecurityEvent),
+//               Microsoft Sentinel UEBA (IdentityInfo)
+// License     : Microsoft Sentinel; Windows security event collection. UEBA only
+//               enriches (account roles and groups); every signal reads the event data
 //
-// Tuning      : - Query period must be P8D - today plus the 7-day baseline; well under the P14D cap.
-//               - TodayFloor - minimum failures today before an account is considered, unless a success from a
-//                 failing source exists.
-//               - SpikeMultiple - multiple of the account's median day that counts as a spike.
-//               - SpraySourceFloor and AttackFailFloor - what makes one source a spraying or bursting origin.
-//               - SuccessPairFloor - attack-class failures from one source at one account before its later success
-//                 counts.
-//               - ExposedDaysFloor - days with internet failures in the prior 7 that make a host known-exposed.
-//               - SensitiveRoles - the roles that make a failing account an admin target; include on-prem Domain
-//                 Admins.
+// Tuning      : - Set the rule query period to P14D; the failure data reads 8 days (the last
+//                 24 hours plus the 7-day baseline), the identity lookup reads 14
+//               - TodayFloor - minimum failures today unless a success exists
+//               - SpikeMultiple - multiple of the account's median day that is a spike
+//               - SpraySourceFloor / AttackFailFloor - what makes one source a spraying origin
+//               - SuccessPairFloor - attack failures from one source before its success counts
+//               - ExposedDaysFloor - prior days with internet failures that mark a host known-exposed
+//               - PrivilegedAccounts - on-premises admin Sam names; AD admin groups are rarely in IdentityInfo
 //
-// Known FPs   : - A user who retries a stale credential many times, fixes it and signs in from the same address
-//                 reads as a success after failures; a quick check with the user closes it.
-//               - A vulnerability scanner or admin jump host inside the network can read as internal origin or
-//                 internal spray; exclude its addresses once confirmed.
-//               - A newly built internet-facing host reads as new exposure for its first days until the baseline
-//                 learns it; confirm the exposure is deliberate.
+// Known FPs   : - A user who retries a stale credential, fixes it and signs in from
+//                 the same address reads as a success after failures; confirm with the user
+//               - A scanner or admin jump host inside the network can read as internal
+//                 origin or internal spray; exclude its addresses once confirmed
+//               - A newly built internet-facing host reads as new exposure for its
+//                 first days; confirm the exposure is deliberate
 //
 // Author      : Bartosz Wysocki | https://www.itprofessor.cloud
-// Version     : 2.0 | 2026-07-19
+// Version     : 2.1 | 2026-12-17 (rolling 24 hours instead of the UTC day; admin signal reads roles,
+//                                 groups and a Sam name list; UEBA optional)
 // =====================================================================
-let BaselineWindow = 8d;          // today plus 7 prior days for baselines and exposure history
-let IdentityLookback = 8d;        // matches the query period; one full UEBA sync cycle
-let TodayFloor = 30;              // minimum failures today, unless a success exists
-let SpikeMultiple = 5;            // multiple of the account's median day that is a spike
-let SpraySourceFloor = 5;         // distinct accounts one source failed against
-let AttackFailFloor = 20;         // attack-class failures from one source
-let SuccessPairFloor = 5;         // attack fails from one source at one account before its success counts
-let ExposedDaysFloor = 3;         // prior days with internet failures that mark a host known-exposed
+let BaselineWindow = 8d;  // today plus 7 prior days for baselines and exposure history
+let IdentityLookback = 14d;  // one full UEBA sync cycle; set the query period to match
+let TodayFloor = 30;  // minimum failures today, unless a success exists
+let SpikeMultiple = 5;  // multiple of the account's median day that is a spike
+let SpraySourceFloor = 5;  // distinct accounts one source failed against
+let AttackFailFloor = 20;  // attack-class failures from one source
+let SuccessPairFloor = 5;  // attack fails from one source at one account before its success counts
+let ExposedDaysFloor = 3;  // prior days with internet failures that mark a host known-exposed
 let FireThreshold = 5;
 // Scoring weights - a success after failures fires alone; everything else needs a second reason
-let W_Success = 5;                // success from a source that was failing against the account
-let W_Internal = 3;               // failures originate inside the network
-let W_NewExposure = 3;            // internet failures on a host with no exposure history
-let W_AdminTarget = 3;            // the account holds a sensitive role
-let W_ValidPressure = 2;          // real account under multi-source attack-shaped spiking pressure
-let W_Spread = 2;                 // spraying source, counted only internally or on new exposure
-let W_Spike = 2;                  // today far above the account's own median day
-let W_Lockout = 1;                // lockouts on a real account
-// Attack-shaped codes; 0xc0000064 is kept so sprays stay visible and ghosts separate from real accounts
+let W_Success = 5;  // success from a source that was failing against the account
+let W_Internal = 3;  // failures originate inside the network
+let W_NewExposure = 3;  // internet failures on a host with no exposure history
+let W_AdminTarget = 3;  // the account holds a sensitive role
+let W_ValidPressure = 2;  // real account under multi-source attack-shaped spiking pressure
+let W_Spread = 2;  // spraying source, counted only internally or on new exposure
+let W_Spike = 2;  // today far above the account's own median day
+let W_Lockout = 1;  // lockouts on a real account
+// Attack-shaped codes; 0xc0000064 kept so sprays stay visible and ghosts separate from real accounts
 let AttackSubStatus = dynamic([
 "0xc000006a", "0xc000006d", "0xc000006e", "0xc0000064",
 "0xc0000070", "0xc000006f", "0xc0000234", "0xc0000072",
@@ -68,7 +67,8 @@ let SensitiveRoles = dynamic([
 "Security Administrator", "User Administrator", "Domain Admins", "Enterprise Admins",
 "Exchange Administrator", "SharePoint Administrator", "Intune Administrator", "Account Operators"
 ]);
-// All user 4625 across today plus the baseline, normalised once; loopback removed
+let PrivilegedAccounts = dynamic([]); // on-prem admin Sam names, lower case
+// All user 4625 over 8 days, normalised once; loopback removed
 let Failures = materialize(SecurityEvent
     | where TimeGenerated > ago(BaselineWindow)
     | where EventID == 4625 and AccountType =~ "User"
@@ -80,9 +80,9 @@ let Failures = materialize(SecurityEvent
     | extend IsExternal = not(ipv4_is_private(IpAddress))
     | extend Day = bin(TimeGenerated, 1d)
 );
-let TodayStart = startofday(now());
-// Baseline from the prior seven days only, so today cannot inflate it. The median is cast to
-// real because percentile of a long returns long, and coalesce with 0.0 must not mix types
+// "Today" is the last 24 hours, not the UTC day, so nothing resets at midnight
+let TodayStart = ago(1d);
+// Prior seven days only; median as real so coalesce with 0.0 keeps one type
 let AccountBaseline = Failures
     | where TimeGenerated < TodayStart
     | summarize DailyCount = count() by AccountSam, Day
@@ -90,19 +90,19 @@ let AccountBaseline = Failures
 let AccountHistIps = Failures
     | where TimeGenerated < TodayStart
     | summarize HistIps = make_set(IpAddress, 500) by AccountSam;
-// Hosts with internet failures on several prior days are known-exposed; their noise is weather
+// Hosts with internet failures on several prior days are known-exposed
 let KnownExposed = toscalar(Failures
     | where TimeGenerated < TodayStart and IsExternal
     | summarize ExposedDays = dcount(Day) by Computer
     | where ExposedDays >= ExposedDaysFloor
     | summarize make_set(Computer, 10000));
-// Per-source spray context today: how many distinct accounts each origin went after
+// Per-source spray context: how many accounts each origin went after
 let SourceSprayToday = Failures
     | where TimeGenerated >= TodayStart
     | summarize SprayAccounts = dcount(AccountSam), SourceAttackFails = countif(IsAttackFail) by IpAddress
     | where SprayAccounts >= SpraySourceFloor or SourceAttackFails >= AttackFailFloor;
 let SprayIps = toscalar(SourceSprayToday | summarize make_set(IpAddress, 100000));
-// A 4624 from a source that already threw attack fails at the account always demands a response
+// A 4624 from a source that already threw attack fails at the account
 let TodayFailPairs = Failures
     | where TimeGenerated >= TodayStart and IsAttackFail
     | summarize FirstFail = min(TimeGenerated), PairFails = count() by AccountSam, IpAddress
@@ -119,11 +119,14 @@ let SuccessAfter = TodayFailPairs
     ) on AccountSam, IpAddress
     | where TimeGenerated > FirstFail
     | summarize SuccessCount = count(), SuccessIps = make_set(IpAddress, 10), FirstSuccess = min(TimeGenerated) by AccountSam;
-// Account roles for the admin signal
-let IdentityContext = IdentityInfo
+// Roles and synced groups for the admin signal; fuzzy, empty without UEBA
+let IdentityContext = union isfuzzy=true
+    (datatable(SamName:string, AssignedRoles:dynamic, GroupMembership:dynamic)[]),
+    (IdentityInfo
     | where TimeGenerated > ago(IdentityLookback)
-    | summarize arg_max(TimeGenerated, AssignedRoles) by SamName = tolower(AccountName);
-// Today's failures per account, classified by outcome, origin, target and exposure
+    | summarize arg_max(TimeGenerated, AssignedRoles, GroupMembership) by SamName = tolower(AccountName)
+    | project SamName, AssignedRoles, GroupMembership);
+// Last 24 hours per account, classified by outcome, origin, target and exposure
 Failures
 | where TimeGenerated >= TodayStart
 | summarize
@@ -153,13 +156,13 @@ Failures
 | extend BaselineMedian = coalesce(BaselineMedian, 0.0)
 | extend NewSources = set_difference(SourceIps, coalesce(HistIps, dynamic([])))
 | extend NewExpHosts = set_difference(ExtComputers, KnownExposed)
-| extend AccountRoles = tostring(AssignedRoles)
+| extend AccountRoles = tostring(set_intersect(array_concat(AssignedRoles, GroupMembership), SensitiveRoles))
 | extend SprayFromHere = set_intersect(SourceIps, SprayIps)
 | extend AccountExists = isnotempty(SamName) or GhostFails < CountToday
 | extend sSuccess = SuccessCount > 0
 | extend sInternal = InternalFails >= 10 or (InternalFails > 0 and InternalFails * 2 >= CountToday)
 | extend sNewExposure = array_length(NewExpHosts) > 0
-| extend sAdmin = AccountRoles has_any (SensitiveRoles)
+| extend sAdmin = AccountRoles has_any (SensitiveRoles) or AccountSam in (PrivilegedAccounts)
 | extend sSpike = CountToday >= (BaselineMedian * SpikeMultiple) and CountToday >= TodayFloor
 | extend sAttackShaped = AttackFailsToday * 2 >= CountToday and AttackFailsToday >= 10
 | extend sValid = AccountExists and sAttackShaped and sSpike and (DistinctSources > 1 or array_length(SprayFromHere) > 0)
@@ -182,8 +185,9 @@ Failures
     sAdmin, "AdminUnderAttack",
     "ValidAccountPressure")
 | extend Severity = case(sSuccess, "High", sInternal or sAdmin, "Medium", "Low")
+| extend PrimaryHost = iff(AlertClass == "NewExternalExposure", tostring(NewExpHosts[0]), PrimaryHost)
 | extend Name = AccountSam
-// Same indicator string as the series; built inline because this query brushes the 10000 char cap
+// Built inline: this query sits close to the 10000 character rule limit
 | extend RiskIndicators = trim(@"\s\|\s*$", strcat(
     iff(sSuccess, "SuccessAfterFail | ", ""),
     iff(sInternal, "InternalOrigin | ", ""),

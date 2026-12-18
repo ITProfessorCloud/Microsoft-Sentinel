@@ -1,38 +1,42 @@
 // =====================================================================
 // TI Mapped IP - Successful Sign-in
 // =====================================================================
-// Description : Fires when an account successfully signs in from an IP listed in threat intelligence, scored by what
-//               makes the success dangerous: single-factor authentication, Entra sign-in risk, a privileged account,
-//               a spray backdrop from the same address, indicator confidence and token-replay shape. Failed attempts
-//               from listed IPs are context columns, never candidates, because a blocked spray from known-bad
-//               infrastructure is internet weather. Indicator values are lowercased so IPv6 matches work, revoked
-//               and expired indicators are honoured, and indicators without an expiry stay valid instead of being
-//               dropped.
+// Description : Fires when an account successfully signs in from an IP listed in threat
+//               intelligence, scored by what makes the success dangerous: single-factor
+//               authentication, Entra sign-in risk, a privileged account, a spray backdrop
+//               from the same address, indicator confidence and token-replay shape. Failed
+//               attempts from listed IPs are context columns, never candidates, because a
+//               blocked spray from known-bad infrastructure is internet weather. Indicator
+//               values are lowercased so IPv6 matches work, and revoked or expired
+//               indicators are honoured.
 // Type        : Detection
 //
 // Tables      : SigninLogs, AADNonInteractiveUserSignInLogs, ThreatIntelIndicators, IdentityInfo
-// Connectors  : Microsoft Entra ID (SignInLogs, NonInteractiveUserSignInLogs); Threat Intelligence
-//               (ThreatIntelIndicators); Microsoft Sentinel UEBA (IdentityInfo)
-// License     : Microsoft Sentinel; Microsoft Entra ID P1 (sign-in logs); P2 recommended (sign-in risk, UEBA).
-//               Without P2 the HighRiskSignIn and PrivilegedAccount signals stay silent
+// Connectors  : Microsoft Entra ID (SignInLogs, NonInteractiveUserSignInLogs),
+//               Threat Intelligence (ThreatIntelIndicators), Microsoft Sentinel UEBA (IdentityInfo)
+// License     : Microsoft Sentinel; Microsoft Entra ID P1 (sign-in logs),
+//               P2 recommended (sign-in risk, UEBA); without P2 those two signals stay silent
 //
-// Tuning      : - Query period must be P14D - the 14d indicator and identity lookups only resolve if the rule looks
-//                 back that far.
-//               - ConfidenceFloor - indicator confidence that counts as high; align to your feeds.
-//               - SprayFloor - distinct accounts failed against from one IP that count as a spray backdrop.
-//               - SensitiveRoles - the roles that make a signed-in account privileged.
-//               - BusinessStart / BusinessEnd - local working hours; TimeGenerated is UTC.
-//               - Raise W_HighConfidence to 2 if your feeds are curated and you want MFA-protected successes from
-//                 high-confidence indicators to fire alone.
+// Tuning      : - Set the rule query period to P14D; the 14d indicator and identity lookups only resolve then
+//               - ConfidenceFloor - indicator confidence that counts as high; align to your feeds
+//               - SprayFloor - distinct accounts failed against from one IP that count as a spray backdrop
+//               - SensitiveRoles - the roles that make a signed-in account privileged
+//               - BusinessStart / BusinessEnd - local working hours; TimeGenerated is UTC, shift to your tenant
+//               - If your feeds are curated and you want MFA-protected successes from high-confidence
+//                 indicators to fire alone, raise W_HighConfidence to 2
 //
-// Known FPs   : - Staff on commercial VPNs or Tor whose egress IP sits in a feed: an MFA-protected, low-risk success
-//                 scores below threshold and stays silent.
-//               - Corporate egress IPs recycled onto low-grade lists: same handling; check TiSources in the row and
-//                 clean the feed rather than the rule.
-//               - A pentest or red team signing in single-factor from flagged infrastructure fires, as it should.
+// Known FPs   : - Staff on commercial VPNs or Tor whose egress IP sits in a feed: an MFA-protected,
+//                 low-risk success scores below threshold and stays silent
+//               - Corporate egress IPs recycled onto low-grade lists: same handling; check TiSources
+//                 in the row and clean the feed rather than the rule
+//               - A pentest or red team signing in single-factor from flagged infrastructure fires,
+//                 as it should
 //
 // Author      : Bartosz Wysocki | https://www.itprofessor.cloud
-// Version     : 1.0 | 2026-07-04
+// Version     : 1.1 | 2026-12-18
+// Changes     : 1.1 NonInteractiveOnly now needs no interactive success from the
+//               same account and IP in 14 days (in a one-hour window almost every
+//               session is token refresh only); window follows ingestion time
 // =====================================================================
 let DetectionWindow = 1h;
 let TiLookback = 14d;             // indicator ingestion window; the rule query period must match
@@ -48,7 +52,7 @@ let W_HighRisk = 2;               // Entra scored the successful sign-in medium 
 let W_Privileged = 2;             // the account holds a sensitive directory role
 let W_SprayBackdrop = 2;          // the same IP also failed against several other accounts
 let W_HighConfidence = 1;         // indicator confidence at or above ConfidenceFloor
-let W_NonInteractiveOnly = 1;     // success arrived only through non-interactive flows; token-replay shape
+let W_NonInteractiveOnly = 1;     // only non-interactive successes, and no interactive success from this IP in 14d; token-replay shape
 let W_OffHours = 1;               // activity outside working hours
 let SensitiveRoles = dynamic([
 "Global Administrator", "Privileged Role Administrator", "Privileged Authentication Administrator",
@@ -59,10 +63,12 @@ let SensitiveRoles = dynamic([
 // Sign-ins in the window, both flavours, IPs lowercased so IPv6 can ever match an indicator
 let WindowSignins = materialize(union isfuzzy=true
     (SigninLogs
-        | where TimeGenerated > ago(DetectionWindow)
+        | where TimeGenerated > ago(TiLookback)
+        | where coalesce(ingestion_time(), TimeGenerated) > ago(DetectionWindow)
         | extend IsInteractive = true),
     (AADNonInteractiveUserSignInLogs
-        | where TimeGenerated > ago(DetectionWindow)
+        | where TimeGenerated > ago(TiLookback)
+        | where coalesce(ingestion_time(), TimeGenerated) > ago(DetectionWindow)
         | extend Status = todynamic(Status), LocationDetails = todynamic(LocationDetails)
         | extend IsInteractive = false)
     | extend IPAddress = tolower(IPAddress)
@@ -97,6 +103,15 @@ let TI = ThreatIntelIndicators
         TiIds = make_set(Id, 10),
         LatestValidUntil = max(ValidUntil)
       by TiIp;
+// Account and IP pairs with an interactive success in the lookback; a session that only
+// refreshes tokens from an address the user has signed in from before is not replay-shaped
+let InteractiveSeen = SigninLogs
+    | where TimeGenerated > ago(TiLookback)
+    | where ResultType == "0"
+    | extend IPAddress = tolower(IPAddress)
+    | where IPAddress in (SigninIpSet)
+    | distinct UserPrincipalName = tolower(UserPrincipalName), IPAddress
+    | extend InteractiveBefore = true;
 // Per-IP failure context: who else this address went after in the same window
 let IpContext = WindowSignins
     | summarize FailedCount = countif(IsSuccess == false),
@@ -123,13 +138,14 @@ WindowSignins
 | join kind=inner TI on $left.IPAddress == $right.TiIp
 | join kind=leftouter IpContext on IPAddress
 | join kind=leftouter IdentityContext on $left.UserPrincipalName == $right.AccountUPN
+| lookup kind=leftouter InteractiveSeen on UserPrincipalName, IPAddress
 | extend UserRoles = tostring(AssignedRoles)
 | extend sNoMfa = SingleFactorCnt > 0
 | extend sHighRisk = RiskySuccesses > 0
 | extend sPrivileged = UserRoles has_any (SensitiveRoles)
 | extend sSpray = TargetedUsers >= SprayFloor
 | extend sHighConf = MaxConfidence >= ConfidenceFloor
-| extend sNonInteractive = InteractiveSuccess == 0
+| extend sNonInteractive = InteractiveSuccess == 0 and isnull(InteractiveBefore)
 | extend sOffHours = OffHoursCount > 0
 | extend RiskScore =
       iff(sNoMfa, W_NoMfa, 0)

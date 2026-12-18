@@ -1,40 +1,44 @@
 // =====================================================================
 // Mass Cloud Resource Deletion Activity
 // =====================================================================
-// Description : Detects mass deletion of Azure resources using weighted risk scoring instead of a raw event count.
-//               Successful delete operations are deduplicated per operation, then scored on the shapes destruction
-//               takes: backup and recovery deletions, resource lock removal alongside deletions, resource group or
-//               subscription scope deletions, deletion volume above the caller's own 14 day hourly maximum, scope
-//               deletions above the caller's own precedent, spread across resource groups, and callers with no
-//               deletion history at all. An alert fires when the combined score reaches the threshold, so no single
-//               routine operation pages an analyst on its own.
+// Description : Detects mass deletion of Azure resources by scoring the
+//               shapes destruction takes (backup and recovery deletions,
+//               lock removal alongside deletions, scope level deletions,
+//               volume and scope spikes measured against the caller's
+//               own 14 day history, callers with no deletion history),
+//               while steady automation and routine churn are absorbed
+//               by per caller baselines and stay below the threshold.
 // Type        : Detection
 //
 // Tables      : AzureActivity, IdentityInfo
-// Connectors  : Azure Activity (stream the activity log from every monitored subscription); UEBA for IdentityInfo
-// License     : Microsoft Sentinel. UEBA adds IdentityInfo enrichment; without it the enrichment columns return
-//               empty and scoring is unchanged
+// Connectors  : Azure Activity (stream the activity log from every
+//               monitored subscription); UEBA for IdentityInfo
+// License     : Microsoft Sentinel; UEBA adds IdentityInfo enrichment,
+//               without it the enrichment columns return empty
 //
-// Tuning      : - Query period must be P14D - the 14d baselines and the history guard only resolve if the rule looks
-//                 back that far.
-//               - DetectionWindow (1h) must equal the rule frequency so every deletion is scored exactly once.
-//               - MinDeleteFloor (10) and NewDeleterFloor (5) are volume gates - raise them in very large estates,
-//                 lower them in small quiet tenants.
-//               - SpikeMultiplier (3) - raise to 5 if steady pipelines still trip after their first baseline forming
-//                 alert.
-//               - ExcludedCallers - add known teardown automation identities sparingly and review the list
-//                 quarterly.
+// Tuning      : - Set the rule query period to P14D; the 14d lookups
+//                 only resolve if the rule itself looks back that far
+//               - DetectionWindow (1h) - keep equal to the rule
+//                 frequency so every deletion is scored exactly once
+//               - MinDeleteFloor (10) / NewDeleterFloor (5) - volume
+//                 gates, raise in large estates, lower in quiet tenants
+//               - SpikeMultiplier (3) - raise to 5 if steady pipelines
+//                 still trip after their first baseline forming alert
+//               - ExcludedCallers - known teardown automation, add
+//                 sparingly and review quarterly
 //
-// Known FPs   : - A new automation identity performing its first large teardown - fires once (no history plus scope
-//                 or volume), afterwards its own history vouches for it; pre-add known identities to ExcludedCallers.
-//               - Planned decommissions - identical telemetry to an attack by design; close against the change
-//                 record.
-//               - Snapshot rotation and pipeline churn - absorbed by the per caller hourly baseline, deliberately
-//                 not excluded by resource type.
+// Known FPs   : - New automation identity's first large teardown -
+//                 fires once, afterwards its own history vouches for it
+//               - Planned decommissions - same telemetry as an attack
+//                 by design, close against the change record
+//               - Snapshot rotation and pipeline churn - absorbed by
+//                 the per caller hourly baseline, deliberately not
+//                 excluded by resource type
 //
 // Author      : Bartosz Wysocki | https://www.itprofessor.cloud
-// Version     : 1.0 | 2026-07-10
+// Version     : 1.1 | 2026-12-17 (callers compared case-insensitively; AadUserId only for object IDs)
 // =====================================================================
+// ===== Tuning variables =====
 let DetectionWindow = 1h;            // scoring window, keep equal to the rule frequency so events are scored once
 let BaselineWindow = 14d;            // per caller deletion history, equals the rule query period
 let MinDeleteFloor = 10;             // deletions in the window before the volume signal can score
@@ -84,6 +88,7 @@ let Deletes = materialize(
     | where Operation endswith "/delete" or Operation startswith SubCancelPrefix
     | where Operation !in (NoiseOps)
     | where isnotempty(Caller) and Caller !in~ (ExcludedCallers)
+    | extend Caller = tolower(Caller)
     | extend IsRecoveryOp = Operation in (RecoveryOps)
     | extend IsScopeOp = Operation == RgScopeOp or Operation startswith SubCancelPrefix
     | extend IsLockOp = Operation == LockOp
@@ -161,13 +166,15 @@ Deletes
         (datatable(AccountUPN: string, AccountDisplayName: string, Department: string, JobTitle: string, AssignedRoles: dynamic)[]),
         (IdentityInfo
         | where TimeGenerated > ago(IdentityLookback)
-        | summarize arg_max(TimeGenerated, AccountDisplayName, Department, JobTitle, AssignedRoles) by AccountUPN
+        | summarize arg_max(TimeGenerated, AccountDisplayName, Department, JobTitle, AssignedRoles) by AccountUPN = tolower(AccountUPN)
         | project AccountUPN, AccountDisplayName, Department, JobTitle, AssignedRoles)
 ) on $left.Caller == $right.AccountUPN
 | extend
     Name = iff(Caller contains "@", tostring(split(Caller, "@", 0)[0]), ""),
     UPNSuffix = iff(Caller contains "@", tostring(split(Caller, "@", 1)[0]), ""),
-    AadUserId = iff(Caller !contains "@", Caller, ""),
+    // service principals and managed identities log their object ID; platform callers such as
+    // Microsoft.RecoveryServices log a provider name, which is not an AadUserId
+    AadUserId = iff(Caller matches regex @"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", Caller, ""),
     SourceIp = tostring(SourceIps[0]),
     AssignedRoles = tostring(AssignedRoles)
 | project

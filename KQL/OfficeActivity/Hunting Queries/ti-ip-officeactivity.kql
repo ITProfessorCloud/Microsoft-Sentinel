@@ -1,52 +1,60 @@
 // =====================================================================
 // TI Mapped IP - Office Activity
 // =====================================================================
-// Description : Fires when a session operating from a threat intelligence listed IP performs Office 365 activity
-//               worth an analyst: exfiltration-class operations (downloads, bulk sync, mail item access, anonymous
-//               links), mailbox manipulation (inbox rules, forwarding, permissions), or mass activity, weighted with
-//               account privilege, indicator confidence, failed-operation bursts and timing. Every OfficeActivity
-//               match is post-authentication, so this rule scores what the session did; the companion sign-in rule
-//               watches how it got in. Ordinary work by staff behind VPN-listed egress scores below threshold. Reads
-//               the current ThreatIntelIndicators table; TLP markings are surfaced, and rows whose client IP cannot
-//               be parsed are dropped.
+// Description : Fires when a session operating from a threat intelligence listed IP performs
+//               Office 365 activity worth an analyst: exfiltration-class operations (downloads,
+//               bulk sync, mail item access, anonymous links), mailbox manipulation (inbox
+//               rules, forwarding, permissions), or mass activity, weighted with account
+//               privilege, indicator confidence, failed-operation bursts and timing. Ordinary
+//               work by staff behind VPN-listed egress scores below threshold. Reads the
+//               current ThreatIntelIndicators table; indicator values are lowercased, revoked
+//               and expired indicators are honoured, TLP markings are surfaced, and rows
+//               whose client IP cannot be parsed are dropped.
 // Type        : Detection
 //
 // Tables      : OfficeActivity, ThreatIntelIndicators, IdentityInfo
-// Connectors  : Microsoft 365 (OfficeActivity); Threat Intelligence (ThreatIntelIndicators); Microsoft Sentinel UEBA
-//               (IdentityInfo)
-// License     : Microsoft Sentinel; Microsoft 365 audit. UEBA only enriches (roles, department). MailItemsAccessed
-//               requires Purview Audit Premium (E5); without it that operation never appears and the file-side
-//               operations carry the signal
+// Connectors  : Microsoft 365 (OfficeActivity), Threat Intelligence (ThreatIntelIndicators),
+//               Microsoft Sentinel UEBA (IdentityInfo)
+// License     : Microsoft Sentinel; Microsoft 365 audit; UEBA only enriches (roles, department).
+//               MailItemsAccessed requires Purview Audit Premium (E5); without it that operation
+//               never appears and the file-side exfiltration operations carry the signal
 //
-// Tuning      : - Query period must be P14D - the 14d indicator and identity lookups only resolve if the rule looks
-//                 back that far.
-//               - ExfilOps / MailManipOps - extend to your estate, for example eDiscovery export operations.
-//               - MassFloor / ObjectFloor - events and distinct objects that count as mass activity.
-//               - FailFloor - explicitly failed operations that count as a probing burst.
-//               - ConfidenceFloor - indicator confidence that counts as high; align to your feeds.
-//               - BusinessStart / BusinessEnd - local working hours; TimeGenerated is UTC.
+// Tuning      : - Set the rule query period to P14D; the 14d indicator and identity lookups only resolve then
+//               - ExfilOps / MailManipOps - extend to your estate, for example eDiscovery export operations
+//               - ExfilFloor - exfiltration-class events that count as bulk movement
+//               - MassFloor / ObjectFloor - events and distinct objects that count as mass activity
+//               - FailFloor - explicitly failed operations that count as a probing burst
+//               - ConfidenceFloor - indicator confidence that counts as high; align to your feeds
+//               - BusinessStart / BusinessEnd - local working hours; TimeGenerated is UTC, shift to your tenant
 //
-// Known FPs   : - Staff behind VPN or Tor egress that sits in a feed doing ordinary work: a handful of routine
-//                 operations scores below threshold and stays silent.
-//               - The same staff member legitimately downloading a project folder fires on ExfilOperations; one look
-//                 at bulk movement from listed infrastructure is the design.
-//               - OneDrive sync retry storms producing failed-operation bursts: weight one, never fires alone.
+// Known FPs   : - Staff behind VPN or Tor egress that sits in a feed doing ordinary work: a handful of
+//                 routine operations scores below threshold and stays silent
+//               - The same staff member legitimately downloading a project folder fires on
+//                 ExfilOperations; that is one look at bulk movement from listed infrastructure, by design
+//               - OneDrive sync retry storms producing failed-operation bursts: weight one, never fires alone
 //
 // Author      : Bartosz Wysocki | https://www.itprofessor.cloud
-// Version     : 1.0 | 2026-07-05
+// Version     : 1.1 | 2026-12-18
+// Changes     : 1.1 the client address falls back to Client_IPAddress, where
+//               MailItemsAccessed and other mailbox audit records keep it; the
+//               exfiltration signal needs ExfilFloor events (or an anonymous link),
+//               so reading mail or opening one file no longer fires alone; the
+//               window follows ingestion time
 // =====================================================================
 let DetectionWindow = 1h;
+let IngestionLag = 1d;            // widest OfficeActivity delay to look back over; the window itself is ingestion time
 let TiLookback = 14d;             // indicator ingestion window; the rule query period must match
 let IdentityLookback = 14d;       // full UEBA sync cycle, for roles and department
 let ConfidenceFloor = 75;         // indicator confidence that counts as high
 let MassFloor = 30;               // events from one user and IP that count as mass activity
 let ObjectFloor = 15;             // distinct objects touched that count as mass activity
+let ExfilFloor = 10;              // exfiltration-class events from one user and IP that count as bulk movement
 let FailFloor = 10;               // explicitly failed operations that count as a probing burst
 let BusinessStart = 7;
 let BusinessEnd = 19;
 let FireThreshold = 4;
 // Scoring weights - what the session did decides; soft context cannot fire on its own
-let W_ExfilOps = 4;               // download, bulk sync, mail item access or anonymous link operations
+let W_ExfilOps = 4;               // ExfilFloor download, sync, copy or mail item access events, or any anonymous link
 let W_MailManip = 4;              // inbox rules, forwarding or mailbox permission changes; the BEC toolkit
 let W_MassActivity = 2;           // event or distinct-object volume past the floors
 let W_Privileged = 2;             // the account holds a sensitive directory role
@@ -68,9 +76,12 @@ let SensitiveRoles = dynamic([
 "Exchange Administrator", "SharePoint Administrator", "Intune Administrator"
 ]);
 // Office activity in the window, client IP parsed from its bracket, port and prefix wrappers;
-// rows whose IP cannot be parsed are dropped
+// mailbox audit records (MailItemsAccessed and others) keep the address in Client_IPAddress.
+// Rows whose IP cannot be parsed are dropped
 let OfficeEvents = materialize(OfficeActivity
-    | where TimeGenerated > ago(DetectionWindow)
+    | where TimeGenerated > ago(IngestionLag)
+    | where coalesce(ingestion_time(), TimeGenerated) > ago(DetectionWindow)
+    | extend ClientIP = coalesce(ClientIP, Client_IPAddress)
     | where isnotempty(ClientIP)
     | extend ClientIPValues = extract_all(@'\[?(::ffff:)?(?P<IPAddress>(\d+\.\d+\.\d+\.\d+)|[^\]%]+)(%\d+)?\]?([-:](?P<Port>\d+))?', dynamic(["IPAddress", "Port"]), ClientIP)[0]
     | extend IPAddress = tolower(iff(array_length(ClientIPValues) > 0, tostring(ClientIPValues[0]), ""))
@@ -121,6 +132,7 @@ OfficeEvents
     EndTime = max(TimeGenerated),
     EventCount = count(),
     ExfilCount = countif(IsExfilOp),
+    AnonLinkCount = countif(Operation =~ "AnonymousLinkCreated"),
     MailManipCount = countif(IsMailManipOp),
     FailedCount = countif(IsFailed),
     DistinctObjects = dcount(OfficeObjectId),
@@ -135,7 +147,7 @@ OfficeEvents
 | join kind=leftouter IpContext on IPAddress
 | join kind=leftouter IdentityContext on $left.UserId == $right.AccountUPN
 | extend UserRoles = tostring(AssignedRoles)
-| extend sExfil = ExfilCount > 0
+| extend sExfil = ExfilCount >= ExfilFloor or AnonLinkCount > 0
 | extend sMailManip = MailManipCount > 0
 | extend sMass = EventCount >= MassFloor or DistinctObjects >= ObjectFloor
 | extend sPrivileged = UserRoles has_any (SensitiveRoles)

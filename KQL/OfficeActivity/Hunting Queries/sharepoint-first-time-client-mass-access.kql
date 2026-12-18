@@ -1,50 +1,47 @@
 // =====================================================================
 // SharePoint Mass File Access From a First-Time Client
 // =====================================================================
-// Description : Detects an account moving SharePoint or OneDrive documents through a client family it has not used
-//               in the preceding 14 days, where the volume, the client type, the site spread or the directory state
-//               make the activity worth an investigation. Client strings are normalised to a version free family so
-//               browser and Office updates do not register as new clients, and novelty is only trusted for accounts
-//               with established history, so an empty or broken baseline degrades the rule to silence rather than to
-//               a flood.
+// Description : Detects an account moving SharePoint or OneDrive documents
+//               through a client family it has not used in the preceding
+//               14 days, scored on client type, volume, site spread and
+//               directory state. Client strings are normalised to a
+//               version free family, and rollout breadth mutes the
+//               novelty weights, so browser updates and estate wide
+//               deployments do not reach the gate.
 // Type        : Detection
 //
 // Tables      : OfficeActivity, IdentityInfo
 // Connectors  : Office 365 (SharePoint); Microsoft Sentinel UEBA for IdentityInfo
-// License     : Office 365 E3 or above for the audit data. IdentityInfo requires UEBA to be enabled, Entra ID P1
-//               minimum. Without IdentityInfo the disabled, guest and privileged signals go silent and the rule
-//               continues on client and volume signals
+// License     : Office 365 E3 or above for the audit data. IdentityInfo needs
+//               UEBA enabled (Entra ID P1 minimum). Without it the disabled,
+//               guest and privileged signals go silent and the rule continues
+//               on client and volume signals.
 //
-// Tuning      : - Query period must be P14D. The 14d client and site baseline only resolves if the rule itself looks
-//                 back that far.
-//               - DetectionWindow must equal the run frequency. Both are 1 day as shipped. Change one and you must
-//                 change the other.
-//               - IngestionLag (12h) must be at least the worst OfficeActivity ingestion delay in the tenant.
-//                 Measure with extend Lag = ingestion_time() - TimeGenerated and take P99. Set too low, late events
-//                 are dropped permanently.
-//               - MinFileCount (25) is the floor for a row to be scored. Raise it to cut volume, lower it to catch
-//                 slower retrieval.
-//               - BulkFileCount (500) is the only signal that fires on its own. Set it above the largest legitimate
-//                 single day browser download in your own data.
-//               - RolloutUsers (10) mutes the client novelty weights when many accounts adopt the same new client in
-//                 one window. Raise it in large tenants.
+// Tuning      : - Set the rule query period to P14D; the 14d client and site
+//                 lookups only resolve if the rule itself looks back that far
+//               - DetectionWindow - which events may fire; must equal the run
+//                 frequency, change one and you change the other
+//               - IngestionLag - real OfficeActivity delay; measure with
+//                 ingestion_time() - TimeGenerated and set at or above P99
+//               - MinFileCount - floor for a row to be scored at all
+//               - BulkFileCount - the only signal that fires on its own
+//               - RolloutUsers - adopters in one window that mark a deployment
 //
-// Known FPs   : - Browser and Office version upgrades. Handled by the ClientFamily normaliser, which strips digit
-//                 runs before comparison, so Chrome 139 and Chrome 140 are one family.
-//               - Content migration tooling such as ShareGate or Mover run under a dedicated account. The account
-//                 has no 14 day baseline on day one so it is dropped, and by day two the tool client sits in its own
-//                 history. Exposure is at most one run.
-//               - Sanctioned bulk clients deployed to many accounts at once, for example a backup agent. Handled by
-//                 the rollout suppression, which zeroes the client and rare weights and demotes bulk volume when
-//                 RolloutUsers accounts or more adopt the same client in one window.
-//               - Guests opening a shared library from a personal browser. Scores 30 and stays silent unless the
-//                 client is also unrecognised and the volume is high.
-//               - A disabled account whose tokens have not yet expired. Sync operations are out of scope and the
-//                 disabled signal is worth 60, below the threshold, so it never fires on its own.
+// Known FPs   : - Browser and Office version churn - ClientFamily strips digits
+//                 so Chrome 139 and Chrome 140 are one family
+//               - Backup or bulk agents deployed to many accounts at once -
+//                 rollout suppression zeroes the client and rare weights
+//               - Content migration tooling (ShareGate, Mover) on a dedicated
+//                 account - no baseline on day one, own history by day two
+//               - Guests opening a shared library from a personal browser -
+//                 scores 30 and stays below the gate
+//               - Disabled accounts finishing on pre-existing tokens - scores
+//                 60 and never fires alone
 //
 // Author      : Bartosz Wysocki | https://www.itprofessor.cloud
-// Version     : 1.0 | 2026-08-14
+// Version     : 1.1 | 2026-12-18
 // =====================================================================
+// Which events may fire: must equal the rule's run frequency
 let DetectionWindow    = 1d;
 // Real ingestion delay of OfficeActivity; widens sight, never firing
 let IngestionLag       = 12h;
@@ -92,10 +89,12 @@ let ClientFamily = (ua:string) {
 };
 // Widest event age the seed may look at
 let SeedWindow = DetectionWindow + IngestionLag;
-// Client and site history, ending before the seed can see anything
+// Client and site history: everything earlier runs have already seen, so no
+// event falls between the baseline and the seed
 let BaselineGrain = materialize(
     OfficeActivity
-    | where TimeGenerated between (ago(BaselineWindow) .. ago(SeedWindow))
+    | where TimeGenerated >= ago(BaselineWindow)
+    | where coalesce(ingestion_time(), TimeGenerated) < ago(DetectionWindow)
     | where RecordType == "SharePointFileOperation"
     | where Operation in (FileOperations)
     | where isnotempty(UserAgent)
@@ -132,7 +131,7 @@ let Identity = IdentityInfo
 // Accounts using a client family they have no history with
 let Candidates = materialize(
     OfficeActivity
-    | extend IngestedAt = ingestion_time()
+    | extend IngestedAt = coalesce(ingestion_time(), TimeGenerated)
     | where TimeGenerated >= ago(SeedWindow)
     | where IngestedAt >= ago(DetectionWindow)
     | where RecordType == "SharePointFileOperation"

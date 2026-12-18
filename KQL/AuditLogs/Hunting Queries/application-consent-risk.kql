@@ -32,7 +32,7 @@
 //                 stays silent by design; see the blind spots in the rule description
 //
 // Author      : Bartosz Wysocki | https://www.itprofessor.cloud
-// Version     : 2.0 | 2026-07-03
+// Version     : 2.1 | 2026-12-17 | gate and scopes read the new grant only; tenant-wide = OnBehalfOfAll; directory write scopes added
 // =====================================================================
 let DetectionWindow = 1h;
 let ConsentHistoryLookback = 14d;  // prior consent per app, for the NewToTenant context flag
@@ -55,7 +55,9 @@ let RiskyScopes = dynamic([
 "Mail.Read", "Mail.ReadWrite", "Mail.Send", "MailboxSettings.ReadWrite",
 "Files.Read.All", "Files.ReadWrite.All", "Sites.Read.All", "Sites.ReadWrite.All",
 "Contacts.Read", "Notes.Read.All", "User.Read.All", "Directory.Read.All",
-"Directory.AccessAsUser.All", "EWS.AccessAsUser.All", "full_access_as_app"
+"Directory.AccessAsUser.All", "EWS.AccessAsUser.All", "full_access_as_app",
+"User.ReadWrite.All", "Group.ReadWrite.All", "Directory.ReadWrite.All", "Application.ReadWrite.All",
+"AppRoleAssignment.ReadWrite.All", "RoleManagement.ReadWrite.Directory"
 ]);
 let SensitiveRoles = dynamic([
 "Global Administrator", "Privileged Role Administrator", "Privileged Authentication Administrator",
@@ -81,12 +83,16 @@ let ConsentEvents = materialize(
         | project AppName = tostring(tr.displayName), AppId = tostring(tr.id), PermBlob = tostring(tr.modifiedProperties)
       )
     | where isnotempty(AppId)
-    | where PermBlob has_any (RiskyScopes)
+    // ConsentAction.Permissions logs "[before] => [after]"; score only what this consent grants
+    | extend PermNew = iff(PermBlob contains "=>", substring(PermBlob, indexof(PermBlob, "=>")), PermBlob)
+    | where PermNew has_any (RiskyScopes)
     // User-Agent pulled with a null-safe extract; an mv-apply on the key drops consents that lack one
     | extend UserAgent = extract(@'"key":"User-Agent","value":"([^"]*)"', 1, tostring(AdditionalDetails))
-    | extend AdminConsentVal = extract(@'IsAdminConsent[^}]*newValue"?:"?\\?"?(True|False)', 1, PermBlob)
-    | extend TenantWideEvent = AdminConsentVal =~ "True" or PermBlob has "AllPrincipals"
-    | extend GrantedScopes = trim(" ", extract(@"Scope:\s*([^,\]]+)", 1, PermBlob))
+    // IsAdminConsent is True whenever an admin consents, even just for themselves.
+    // OnBehalfOfAll and ConsentType AllPrincipals are what make a grant tenant-wide.
+    | extend OnBehalfOfAllVal = extract(@'OnBehalfOfAll[^}]*newValue"?:"?\\?"?(True|False)', 1, PermBlob)
+    | extend TenantWideEvent = OnBehalfOfAllVal =~ "True" or PermNew has "AllPrincipals"
+    | extend GrantedScopes = trim(" ", strcat_array(extract_all(@"Scope:\s*([^,\]]+)", PermNew), " "))
     | extend HourOfDay = datetime_part("Hour", TimeGenerated)
     | extend OffHoursEvent = HourOfDay < BusinessStart or HourOfDay >= BusinessEnd or dayofweek(TimeGenerated) in (0d, 6d)
 );

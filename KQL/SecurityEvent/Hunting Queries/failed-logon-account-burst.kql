@@ -1,51 +1,50 @@
 // =====================================================================
 // Failed Logon Burst Against a Valid Account - Windows
 // =====================================================================
-// Description : Rebuild of the Microsoft rule Failed logon attempts by valid accounts within 10 mins. Keeps the
-//               account as the subject, as the original intends, and repairs the counting: 4625 failures are
-//               totalled per account across every source, host and substatus instead of fragmenting across them, so
-//               the threshold is reached by the account rather than by a narrow slice of its events. Only
-//               attack-shaped reasons (bad password, unknown user name, locked, disabled, unauthorised workstation
-//               or hours) feed the burst, while operational reasons (expired password or account, must-change, clock
-//               skew, service faults) are counted and reported as context but never trigger. Non-existent accounts
-//               (substatus 0xc0000064) remain excluded because a name that does not exist is not a valid account. On
-//               top of the burst the rule scores privileged targets, distributed origins, external sources, lockout
-//               pressure, multiple destination hosts and off-hours timing into RiskScore, gated at FireThreshold,
-//               with the firing reasons written to RiskIndicators.
+// Description : Tuned version of the content hub "Failed logon attempts by valid accounts
+//               within 10 mins" rule. Keeps the account as the subject, as the template
+//               intends, and changes the counting: failures are totalled per account across every
+//               source, host and substatus instead of fragmenting across them, and only
+//               attack-shaped reasons (bad password, unknown user, locked, disabled,
+//               unauthorised workstation or hours) feed the burst. Operational reasons
+//               (expired password or account, must-change, clock skew, service faults)
+//               are reported as context and never trigger. Non-existent accounts remain
+//               excluded; a name that does not exist is not a valid account under attack.
+//               Scores privileged targets, distributed origins, external sources, lockout
+//               pressure, multiple hosts and off-hours timing on top of the burst.
 // Type        : Detection
 //
 // Tables      : SecurityEvent, WindowsEvent, IdentityInfo
-// Connectors  : Security Events via AMA or Windows Security Events (SecurityEvent / WindowsEvent); Microsoft
-//               Sentinel UEBA (IdentityInfo)
-// License     : Microsoft Sentinel with Windows security event collection. UEBA is enrichment only; without it the
-//               admin-targeted signal stays silent and every other signal still reads the event data
+// Connectors  : Security Events via AMA or Windows Security Events (SecurityEvent / WindowsEvent),
+//               Microsoft Sentinel UEBA (IdentityInfo)
+// License     : Microsoft Sentinel; Windows security event collection. UEBA only enriches
+//               (roles and groups held by the targeted account); every other signal reads the event data
 //
-// Tuning      : - Query period must stay at P14D; the 14 day identity lookup only resolves if the rule looks back
-//                 that far. The API requires a frequency of at least 1 hour once the period reaches 2 days, so the
-//                 rule runs hourly and DetectionWindow holds the burst to the last hour so nothing is double counted.
-//               - DetectionWindow - keep equal to the run frequency; the burst window.
-//               - AttackFailFloor - attack-class failures against one account that make it a burst; raise in large
-//                 domains with chatty legacy applications.
-//               - LowActivityFloor - attack-class failures that earn an account a scored row at all; combinations
-//                 such as a privileged target with an external source can fire below the full burst.
-//               - MultiSourceFloor - distinct origins before the account counts as distributed; three, not two,
-//                 because two origins is what a phone and a laptop look like after a password change.
-//               - BusinessStart / BusinessEnd - local working hours; TimeGenerated is UTC, shift to your tenant.
-//               - SensitiveRoles - align with the groups that matter in your directory, including on-premises Domain
-//                 Admins and Account Operators.
+// Tuning      : - Set the rule query period to P14D; the 14d identity lookup only resolves if the rule looks back that far
+//               - DetectionWindow - keep equal to the run frequency (1h); BurstSpan - the 10 minute burst inside it
+//               - AttackFailFloor - attack-class failures against one account that make it a burst
+//               - LowActivityFloor - attack-class failures that earn an account a scored row at all
+//               - MultiSourceFloor - distinct origins before the account counts as distributed;
+//                 three, not two, because two origins is what a phone and a laptop look like
+//                 after a password change
+//               - BusinessStart / BusinessEnd - local working hours; TimeGenerated is UTC, shift to your tenant
+//               - PrivilegedAccounts - on-premises admin Sam names; Domain Admins membership is not in
+//                 IdentityInfo unless the group is synced to Entra ID, and by default it is not
 //
-// Known FPs   : - A cached credential retrying after a password change - bad password reasons from one or two
-//                 devices; below MultiSourceFloor it needs the full burst to fire and the indicators name the shape
-//                 instantly.
-//               - A service account with an expired secret - operational reasons dominate, the attack failure count
-//                 stays low and the row never reaches scoring.
-//               - A scheduled task holding a stale secret - bad password class from one source and one host with
-//                 batch logon type; fix the configuration or exclude the Sam name.
+// Known FPs   : - A cached credential retrying after a password change: bad-password reasons
+//                 from one or two devices; below MultiSourceFloor it needs the full burst to
+//                 fire, and the indicators name the shape instantly
+//               - A service account with an expired secret: operational reasons dominate, the
+//                 attack-failure count stays low, and the row never reaches scoring
+//               - A scheduled task holding a stale secret: bad-password class from one source
+//                 and one host, batch logon type; fix the configuration or exclude the Sam name
 //
 // Author      : Bartosz Wysocki | https://www.itprofessor.cloud
-// Version     : 1.0 | 2026-07-18
+// Version     : 1.1 | 2026-12-17 (hourly run with a 10 minute burst peak; admin signal reads roles, groups
+//                                 and a Sam name list; UEBA optional)
 // =====================================================================
-let DetectionWindow = 1h;         // the burst window; keep equal to the run frequency
+let DetectionWindow = 1h;         // the scoring window; keep equal to the run frequency (hourly, see Rule Settings)
+let BurstSpan = 10m;              // the burst itself: attack-class failures inside any 10 minutes of the window
 let IdentityLookback = 14d;       // full UEBA sync cycle, for roles held by the targeted account
 let AttackFailFloor = 20;         // attack-class failures against one account that make it a burst
 let LowActivityFloor = 10;        // attack-class failures that earn an account a scored row
@@ -94,6 +93,7 @@ let SensitiveRoles = dynamic([
 "Security Administrator", "User Administrator", "Domain Admins", "Enterprise Admins",
 "Exchange Administrator", "SharePoint Administrator", "Intune Administrator", "Account Operators"
 ]);
+let PrivilegedAccounts = dynamic([]);  // on-premises admin Sam names, e.g. "adm-jsmith"; IdentityInfo rarely carries AD admin groups
 // Normalised 4625 events from both collectors, one shape. LogonType is cast to int on both
 // sides; leave int against string across the fuzzy union and the column splits into
 // LogonType_int and LogonType_string, and later references fail to resolve
@@ -130,11 +130,24 @@ let FailedLogons = materialize(union isfuzzy=true
     | extend HourOfDay = datetime_part("Hour", TimeGenerated)
     | extend OffHoursEvent = HourOfDay < BusinessStart or HourOfDay >= BusinessEnd or dayofweek(TimeGenerated) in (0d, 6d)
 );
-// Roles held by each account, from UEBA. Absent UEBA the lookup returns nothing and the
-// admin signal stays silent; every other signal reads the event data
-let IdentityContext = IdentityInfo
+// Entra roles and group memberships held by each account, from UEBA. The union is fuzzy: absent
+// UEBA the lookup returns nothing and only the PrivilegedAccounts list feeds the admin signal
+let IdentityContext = union isfuzzy=true
+    (datatable(AccountKey:string, AssignedRoles:dynamic, GroupMembership:dynamic)[]),
+    (IdentityInfo
     | where TimeGenerated > ago(IdentityLookback)
-    | summarize arg_max(TimeGenerated, AssignedRoles) by AccountKey = tolower(AccountName);
+    | summarize arg_max(TimeGenerated, AssignedRoles, GroupMembership) by AccountKey = tolower(AccountName)
+    | project AccountKey, AssignedRoles, GroupMembership);
+// Peak attack-class failures in any sliding BurstSpan, from one-minute slots (at most 60 per account).
+// This keeps the template's "20 in 10 minutes" while the rule runs hourly
+let AttackSlots = FailedLogons
+    | where IsAttackFail
+    | summarize SlotCount = count() by TargetAccount, Slot = bin(TimeGenerated, 1m);
+let BurstPeak = AttackSlots
+    | join kind=inner (AttackSlots | project TargetAccount, LaterSlot = Slot, LaterCount = SlotCount) on TargetAccount
+    | where LaterSlot >= Slot and LaterSlot < Slot + BurstSpan
+    | summarize InSpan = sum(LaterCount) by TargetAccount, Slot
+    | summarize PeakAttack10m = max(InSpan) by TargetAccount;
 // One row per targeted account, scored on the shape of the failures against it
 FailedLogons
 | summarize
@@ -156,11 +169,12 @@ FailedLogons
     OffHoursCount = countif(OffHoursEvent)
   by TargetAccount, TargetUserName, TargetDomainName
 | where AttackFailures >= LowActivityFloor
+| lookup kind=leftouter BurstPeak on TargetAccount
 | extend AccountKey = tolower(TargetUserName)
 | lookup kind=leftouter IdentityContext on AccountKey
-| extend HeldRoles = tostring(AssignedRoles)
-| extend sBurst = AttackFailures >= AttackFailFloor
-| extend sAdminTargeted = HeldRoles has_any (SensitiveRoles)
+| extend HeldRoles = tostring(set_intersect(array_concat(AssignedRoles, GroupMembership), SensitiveRoles))
+| extend sBurst = PeakAttack10m >= AttackFailFloor
+| extend sAdminTargeted = HeldRoles has_any (SensitiveRoles) or TargetUserName in~ (PrivilegedAccounts)
 | extend sMultiSource = DistinctSources >= MultiSourceFloor
 | extend sExternal = ExternalCount > 0
 | extend sLockout = LockoutFailures > 0
@@ -194,7 +208,7 @@ FailedLogons
 | project
     StartTime, EndTime, RiskScore, RiskIndicators,
     TargetAccount, TargetUserName, TargetDomainName, HeldRoles,
-    TotalFailures, AttackFailures, OperationalFails, LockoutFailures,
+    TotalFailures, AttackFailures, PeakAttack10m, OperationalFails, LockoutFailures,
     DistinctSources, DistinctHosts, SourceList, SampleIp, SampleHost,
     TargetHosts, SubStatuses, LogonTypes, OffHoursCount
 | sort by RiskScore desc, AttackFailures desc
