@@ -5,7 +5,8 @@
 //               the short-lived account actually did something: signed in, or was granted a
 //               directory role during its life. A create/delete pair with no activity is treated
 //               as lifecycle churn and suppressed. Shortness of life and a single human running
-//               the whole lifecycle add weight.
+//               the whole lifecycle add weight. Activity is a hard gate: no sign-in and no role
+//               grant means no alert, whatever the score.
 // Type        : Detection
 //
 // Tables      : AuditLogs, SigninLogs, AADNonInteractiveUserSignInLogs
@@ -24,7 +25,7 @@
 //               - An admin error: account created, used briefly, removed same day - low volume, expected
 //
 // Author      : Bartosz Wysocki | https://www.itprofessor.cloud
-// Version     : 1.0 | 2026-06-17
+// Version     : 1.1 | 2026-12-17 | explicit activity gate; deleted-UPN prefix stripped
 // =====================================================================
 let DetectionWindow = 1h;        // recent deletions that trigger evaluation
 let LookbackWindow = 7d;         // window to find the matching creation and any in-life activity
@@ -44,7 +45,9 @@ let Deletions = AuditLogs
     | where OperationName =~ "Delete user"
     | mv-apply tr = TargetResources on (
         where tostring(tr.type) =~ "User"
-        | extend UserId = tostring(tr.id), TargetUPN = tolower(tostring(tr.userPrincipalName))
+        // Deleted users carry their object id (32 hex chars, no dashes) in front of the UPN; strip it
+        | extend UserId = tostring(tr.id),
+                 TargetUPN = tolower(extract(@"(?i)^([a-f0-9]{32})?_?(.+)$", 2, tostring(tr.userPrincipalName)))
       )
     | extend DeletedByUser = tolower(tostring(InitiatedBy.user.userPrincipalName)),
              DeletedByApp = tostring(InitiatedBy.app.displayName),
@@ -91,6 +94,8 @@ Pairs
 | extend SignedIn = coalesce(SignInCount, 0) > 0
 | extend RoleGranted = coalesce(RoleGrantCount, 0) > 0
 | extend SameUserActor = isnotempty(CreatedByUser) and CreatedByUser == DeletedByUser
+// The gate: an account that never signed in and was never handed a role is churn
+| where SignedIn or RoleGranted
 | extend LifeWeight = case(Lifetime < VeryShortLife, W_VeryShortLife, Lifetime < ShortLife, W_ShortLife, 0)
 | extend Score = LifeWeight
                + toint(SignedIn)      * W_SignedIn

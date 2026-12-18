@@ -1,104 +1,105 @@
 {
-    "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
-    "contentVersion": "1.0.0.0",
-    "parameters": {
-        "workspace": {
-            "type": "String"
-        }
-    },
-    "resources": [
-        {
-            "id": "[concat(resourceId('Microsoft.OperationalInsights/workspaces/providers', parameters('workspace'), 'Microsoft.SecurityInsights'),'/alertRules/conditional-access-bypass-open-gate')]",
-            "name": "[concat(parameters('workspace'),'/Microsoft.SecurityInsights/conditional-access-bypass-open-gate')]",
-            "type": "Microsoft.OperationalInsights/workspaces/providers/alertRules",
-            "kind": "Scheduled",
-            "apiVersion": "2023-12-01-preview",
-            "properties": {
-                "displayName": "Conditional Access Bypass - Open Gate or Legacy Auth Success",
-                "description": "Detects successful sign-ins that bypassed Conditional Access, either structurally (legacy / non-modern auth that grant controls cannot reach) or functionally (an enabled CA policy reported failure but the sign-in still succeeded). Unions interactive and non-interactive sign-in logs, normalizes nested device/location/status fields, excludes report-only policy results, suppresses benign status codes, enriches with a 1-day CA-failure grind baseline and UEBA identity context, then scores each result with a composite RiskIndicators field.\n\nTABLES: SigninLogs, AADNonInteractiveUserSignInLogs, IdentityInfo\nCONNECTORS: Microsoft Entra ID (Diagnostic Settings - SignInLogs, NonInteractiveUserSignInLogs), Microsoft Sentinel UEBA (IdentityInfo)\nLICENSE: Microsoft Sentinel (Log Analytics workspace) + Microsoft Entra ID P1 (CA logs); P2 recommended (sign-in risk, UEBA / IdentityInfo)\n\nTUNING:\n1. LegacyAuthClients list - which ClientAppUsed values count as legacy; trim to what you have not yet blocked\n2. SensitiveApps list - optional allowlist of AppDisplayName/ResourceDisplayName to focus on; empty = all apps\n3. BenignErrorCodes list - status/error codes to suppress; replaces the original ConditionalAccessBenignStatusCodes watchlist\n4. GrindThreshold - prior-failure count that sets PrecededByRepeatedFailures\n5. DetectionWindow - keep aligned to the rule run frequency\n\nKNOWN FALSE POSITIVES:\n1. Sanctioned service mailboxes or scanners still using legacy protocols - add to an exclusion or SensitiveApps inversion\n2. Migration / coexistence tooling authenticating over EWS or Exchange Online PowerShell - baseline and exclude by app\n3. Report-only policies are excluded by design; verify if your tenant runs heavily in report-only\n4. Single-factor successes on apps genuinely outside any MFA policy - tune SensitiveApps to focus the SingleFactorOnly signal\n\nINVESTIGATION STEPS:\n1. Check Signal - LegacyAuthSuccess (structural) vs FailOpenControl (a policy reported failure yet sign-in succeeded).\n2. Review RiskIndicators - ControlFailedButSignInSucceeded + ElevatedSignInRisk + SingleFactorOnly together = immediate escalation.\n3. For FailOpenControl, examine FailedPolicy / FailedPolicyResult - which enforcing policy did not engage, and why.\n4. For LegacyAuthSuccess, confirm whether the ClientAppUsed protocol is expected for this user/app or should be blocked.\n5. Check PriorCAFailures / DistinctFailingIPs - a bypass preceded by repeated failures suggests a grind into a gap.\n6. Review RiskLevelDuringSignIn, IPAddress, City/Country and DeviceId against the user's normal pattern.\n7. If IsServiceAccount is true, validate the app/protocol is a sanctioned automation path; otherwise treat as suspicious.\n8. Correlate CorrelationId across SigninLogs for the full authentication chain.\n\nBLIND SPOTS:\nDoes not detect CA policy configuration tampering (disable/scope changes) - build the companion AuditLogs detection for that. Report-only policy results are intentionally excluded. Bypasses that produce no sign-in log (e.g. token replay outside these tables) are not covered. IdentityInfo UEBA columns silently return empty if UEBA is not enabled.\n\nAuthor: Bartosz Wysocki | https://www.itprofessor.cloud\nVersion: 1.0 | 2026-06-15",
-                "severity": "Medium",
-                "enabled": true,
-                "query": "// =====================================================================\n// Conditional Access Bypass - Open Gate or Legacy Auth Success\n// =====================================================================\n// Tables : SigninLogs, AADNonInteractiveUserSignInLogs, IdentityInfo\n// License : Microsoft Sentinel + Microsoft Entra ID P1 (P2 recommended)\n// Tuning : see rule description for full tuning notes\n// Author : Bartosz Wysocki | itprofessor.cloud\n// Version : 1.0 | 2026-06-15\n// =====================================================================\nlet LegacyAuthClients = dynamic([\n\"Other clients\",\n\"IMAP4\",\n\"POP3\",\n\"SMTP\",\n\"Authenticated SMTP\",\n\"MAPI\",\n\"Exchange ActiveSync\",\n\"Exchange Web Services\",\n\"Exchange Online PowerShell\",\n\"AutoDiscover\"\n]);\nlet SensitiveApps = dynamic([]); // empty = evaluate all apps; populate to focus SensitiveAppAccessed\nlet BenignErrorCodes = dynamic([\"50140\"]); // example: 'keep me signed in' interrupt; tune for your environment\nlet GrindThreshold = 5;\nlet DetectionWindow = 1h;\n// Normalizer: flatten the nested device / location / status fields once, reuse per branch\nlet NormalizeSignins = (tableName:string) {\n table(tableName)\n | extend CAPolicies = parse_json(ConditionalAccessPolicies),\n DeviceDetailJson = todynamic(DeviceDetail),\n LocationJson = todynamic(LocationDetails),\n StatusJson = todynamic(Status)\n | extend OS = tostring(DeviceDetailJson.operatingSystem),\n Browser = tostring(DeviceDetailJson.browser),\n DeviceId = tostring(DeviceDetailJson.deviceId),\n IsCompliant = tostring(DeviceDetailJson.isCompliant),\n City = tostring(LocationJson.city),\n State = tostring(LocationJson.state),\n Country = tostring(LocationJson.countryOrRegion),\n StatusErrorCode = tostring(StatusJson.errorCode),\n StatusDetails = tostring(StatusJson.additionalDetails),\n SourceTable = tableName\n};\n// Grind context: CA failures per user over 1d, keyed on stable UserId (not user agent)\nlet GrindBaseline = SigninLogs\n | where TimeGenerated > ago(1d)\n | where ConditionalAccessStatus =~ \"failure\"\n | summarize PriorCAFailures = count(), DistinctFailingIPs = dcount(IPAddress) by UserId;\nlet IdentityContext = IdentityInfo\n | where TimeGenerated > ago(14d)\n | summarize arg_max(TimeGenerated, *) by AccountUPN\n | project AccountUPN, AccountCreationTime, Department, JobTitle, Manager, AssignedRoles, IsMFARegistered, IsAccountEnabled, IsServiceAccount, EntityRiskScore, UserType;\n// --- Branch A: structural bypass - legacy / non-modern auth that SUCCEEDED ---\n// This is the branch where the non-interactive table earns its place\nlet LegacyBypass = union isfuzzy=true\n (NormalizeSignins(\"SigninLogs\")),\n (NormalizeSignins(\"AADNonInteractiveUserSignInLogs\"))\n | where TimeGenerated > ago(DetectionWindow)\n | where ResultType == \"0\"\n | where ClientAppUsed in~ (LegacyAuthClients)\n | extend Signal = \"LegacyAuthSuccess\", FailedPolicy = \"\", FailedPolicyResult = \"\";\n// --- Branch B: functional bypass - enabled CA policy reported failure but sign-in SUCCEEDED ---\n// Interactive only; report-only results are excluded so we only see enforcing policies\nlet FailOpenBypass = NormalizeSignins(\"SigninLogs\")\n | where TimeGenerated > ago(DetectionWindow)\n | where ResultType == \"0\"\n | mv-apply CAP = CAPolicies on (\n where tostring(CAP.result) =~ \"failure\"\n and isnotempty(CAP.enforcedGrantControls)\n | project FailedPolicy = tostring(CAP.displayName),\n FailedPolicyResult = tostring(CAP.result)\n )\n | extend Signal = \"FailOpenControl\";\n// --- Combine, filter benign, enrich, score ---\nunion LegacyBypass, FailOpenBypass\n| where StatusErrorCode !in (BenignErrorCodes)\n| join kind=leftouter GrindBaseline on UserId\n| extend PriorCAFailures = coalesce(PriorCAFailures, 0), DistinctFailingIPs = coalesce(DistinctFailingIPs, 0)\n| join kind=leftouter IdentityContext on $left.UserPrincipalName == $right.AccountUPN\n| extend TargetAccountAgeDays = datetime_diff('day', now(), AccountCreationTime)\n| extend Name = tostring(split(UserPrincipalName, \"@\")[0]), UPNSuffix = tostring(split(UserPrincipalName, \"@\")[1])\n| extend Risk_1 = iff(Signal == \"LegacyAuthSuccess\", \"LegacyAuthBypass\", \"\")\n| extend Risk_2 = iff(Signal == \"FailOpenControl\", \"ControlFailedButSignInSucceeded\", \"\")\n| extend Risk_3 = iff(tolower(tostring(RiskLevelDuringSignIn)) in (\"high\", \"medium\"), \"ElevatedSignInRisk\", \"\")\n| extend Risk_4 = iff(AuthenticationRequirement =~ \"singleFactorAuthentication\", \"SingleFactorOnly\", \"\")\n| extend Risk_5 = iff(PriorCAFailures >= GrindThreshold, \"PrecededByRepeatedFailures\", \"\")\n| extend Risk_6 = iff(IsServiceAccount == true, \"TargetIsServiceAccount\", \"\")\n| extend Risk_7 = iff(array_length(SensitiveApps) > 0 and (AppDisplayName in~ (SensitiveApps) or ResourceDisplayName in~ (SensitiveApps)), \"SensitiveAppAccessed\", \"\")\n| extend RiskIndicators = trim(@\"\\s\\|\\s*$\", strcat(\n iff(isnotempty(Risk_1), strcat(Risk_1, \" | \"), \"\"),\n iff(isnotempty(Risk_2), strcat(Risk_2, \" | \"), \"\"),\n iff(isnotempty(Risk_3), strcat(Risk_3, \" | \"), \"\"),\n iff(isnotempty(Risk_4), strcat(Risk_4, \" | \"), \"\"),\n iff(isnotempty(Risk_5), strcat(Risk_5, \" | \"), \"\"),\n iff(isnotempty(Risk_6), strcat(Risk_6, \" | \"), \"\"),\n iff(isnotempty(Risk_7), strcat(Risk_7, \" | \"), \"\")\n))\n| project\n TimeGenerated, Signal, RiskIndicators,\n UserPrincipalName, Name, UPNSuffix, UserId,\n AppDisplayName, ResourceDisplayName, ClientAppUsed,\n ResultType, ResultDescription, ConditionalAccessStatus,\n FailedPolicy, FailedPolicyResult,\n AuthenticationRequirement, RiskLevelDuringSignIn, RiskState,\n IPAddress, City, State, Country, OS, Browser, DeviceId, IsCompliant,\n StatusErrorCode, StatusDetails,\n PriorCAFailures, DistinctFailingIPs,\n Department, JobTitle, Manager, AssignedRoles,\n IsMFARegistered, IsAccountEnabled, IsServiceAccount, EntityRiskScore, UserType, TargetAccountAgeDays,\n CorrelationId, SourceTable, Id\n| sort by TimeGenerated desc",
-                "queryFrequency": "PT1H",
-                "queryPeriod": "PT1H",
-                "triggerOperator": "GreaterThan",
-                "triggerThreshold": 0,
-                "suppressionDuration": "PT1H",
-                "suppressionEnabled": false,
-                "startTimeUtc": null,
-                "tactics": [
-                    "DefenseEvasion",
-                    "CredentialAccess"
-                ],
-                "techniques": [
-                    "T1556",
-                    "T1078",
-                    "T1110"
-                ],
-                "subTechniques": [
-                    "T1556.009",
-                    "T1078.004"
-                ],
-                "alertRuleTemplateName": null,
-                "incidentConfiguration": {
-                    "createIncident": true,
-                    "groupingConfiguration": {
-                        "enabled": true,
-                        "reopenClosedIncident": false,
-                        "lookbackDuration": "PT5H",
-                        "matchingMethod": "Selected",
-                        "groupByEntities": [
-                            "Account"
-                        ],
-                        "groupByAlertDetails": null,
-                        "groupByCustomDetails": null
-                    }
-                },
-                "eventGroupingSettings": {
-                    "aggregationKind": "SingleAlert"
-                },
-                "alertDetailsOverride": {
-                    "alertDisplayNameFormat": "CA Bypass [{{Signal}}]: {{UserPrincipalName}} reached {{AppDisplayName}}",
-                    "alertDescriptionFormat": "Risk flags: {{RiskIndicators}} | Client app: {{ClientAppUsed}} | Source IP: {{IPAddress}}"
-                },
-                "customDetails": {
-                    "Signal": "Signal",
-                    "RiskIndicators": "RiskIndicators",
-                    "ClientAppUsed": "ClientAppUsed",
-                    "AppDisplayName": "AppDisplayName",
-                    "FailedPolicy": "FailedPolicy",
-                    "FailedPolicyResult": "FailedPolicyResult",
-                    "AuthRequirement": "AuthenticationRequirement",
-                    "SignInRiskLevel": "RiskLevelDuringSignIn",
-                    "PriorCAFailures": "PriorCAFailures"
-                },
-                "entityMappings": [
-                    {
-                        "entityType": "Account",
-                        "fieldMappings": [
-                            {
-                                "identifier": "Name",
-                                "columnName": "Name"
-                            },
-                            {
-                                "identifier": "UPNSuffix",
-                                "columnName": "UPNSuffix"
-                            }
-                        ]
-                    },
-                    {
-                        "entityType": "IP",
-                        "fieldMappings": [
-                            {
-                                "identifier": "Address",
-                                "columnName": "IPAddress"
-                            }
-                        ]
-                    }
-                ],
-                "sentinelEntitiesMappings": null,
-                "templateVersion": null
-            }
-        }
-    ]
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "workspace": {
+      "type": "String"
+    }
+  },
+  "resources": [
+    {
+      "id": "[concat(resourceId('Microsoft.OperationalInsights/workspaces/providers', parameters('workspace'), 'Microsoft.SecurityInsights'),'/alertRules/conditional-access-bypass-open-gate')]",
+      "name": "[concat(parameters('workspace'),'/Microsoft.SecurityInsights/conditional-access-bypass-open-gate')]",
+      "type": "Microsoft.OperationalInsights/workspaces/providers/alertRules",
+      "kind": "Scheduled",
+      "apiVersion": "2023-12-01-preview",
+      "properties": {
+        "displayName": "Conditional Access Bypass - Fail-Open or Anomalous Legacy Auth",
+        "description": "Finds sign-ins that succeeded without Conditional Access doing its job, in two shapes. Structural: a successful legacy-protocol sign-in (IMAP, POP3, SMTP, EWS, ActiveSync and friends) that is new for the identity, either a first-ever legacy client or a high-risk legacy client from an unseen /16 network. Functional: an interactive sign-in that succeeded while an enforced, non-block grant control reported failure (fail-open). Each hit is scored with identity context (privileged roles, service accounts), sign-in risk, single-factor auth and prior CA failures, and fires at RiskScore >= 50.\n\nTABLES: SigninLogs, AADNonInteractiveUserSignInLogs, IdentityInfo\nCONNECTORS: Microsoft Entra ID (SignInLogs, NonInteractiveUserSignInLogs), Microsoft Sentinel UEBA (IdentityInfo)\nLICENSE: Microsoft Sentinel + Microsoft Entra ID P1 (CA results); P2 recommended (sign-in risk, UEBA)\n\nRULE SETTINGS: run every 1 hour, query period 14 days. The 14-day period is required: the legacy-client and network baselines, the IdentityInfo lookup and the 1-day failure baseline all read back further than the 1-hour detection window. With a shorter query period every legacy sign-in looks new and service-account suppression stops working.\n\nTUNING:\n1. LegacyAuthClients - legacy ClientAppUsed values; trim to what you have not blocked yet.\n2. HighRiskLegacy - protocols that score extra and qualify for the new-network signal.\n3. KnownServiceUPNs - sanctioned legacy-auth service accounts to exclude outright.\n4. BaselineWindow / BaselineCutoff / MinBaselineHits - history depth and how often a client must appear to count as normal.\n5. W_* weights and FireThreshold - shift to fit your environment.\n6. BenignErrorCodes - status codes to suppress.\n\nKNOWN FALSE POSITIVES:\n1. A user's first legitimate use of a legacy client alerts on each hourly run until it ages into the baseline (up to 48 hours). Incident grouping by Account keeps this to one incident per window.\n2. Migration or coexistence tooling on EWS / Exchange Online PowerShell - add to KnownServiceUPNs.\n3. App passwords and service accounts are down-weighted, not excluded.\n\nINVESTIGATION:\n1. Signal: CAFailOpen (policy failed, sign-in succeeded) is a misconfiguration or evasion and needs a look every time. NewLegacyClient / LegacyFromNewNet: confirm the protocol is expected for this user.\n2. RiskIndicators: CAControlFailedButAllowed, ElevatedSignInRisk and SingleFactorOnly together mean escalate.\n3. Policies lists the enforced policies that reported failure.\n4. PriorCAFailures / DistinctFailIPs: a success after repeated failures suggests someone working at the control.\n5. Follow CorrelationId through SigninLogs for the full chain.\n\nBLIND SPOTS: does not detect Conditional Access policy changes (disable, exclusions, report-only); use the companion AuditLogs detection. Report-only results are excluded by design. IdentityInfo columns are empty if UEBA is off.\n\nAuthor: Bartosz Wysocki | https://www.itprofessor.cloud\nVersion: 2.1 | 2026-12-17",
+        "severity": "Medium",
+        "enabled": true,
+        "query": "let DetectionWindow=1h;\nlet BaselineWindow=14d;\nlet BaselineCutoff=2d;\nlet MinBaselineHits=3;\nlet FireThreshold=50;\nlet GrindThreshold=5;\nlet LegacyAuthClients=dynamic([\"Other clients\",\"IMAP4\",\"POP3\",\"SMTP\",\"Authenticated SMTP\",\n\"MAPI\",\"Exchange ActiveSync\",\"Exchange Web Services\",\n\"Exchange Online PowerShell\",\"AutoDiscover\"]);\nlet HighRiskLegacy=dynamic([\"Other clients\",\"IMAP4\",\"POP3\",\"Exchange Online PowerShell\"]);\nlet BenignErrorCodes=dynamic([\"50140\"]);\nlet KnownServiceUPNs=dynamic([]);\nlet W_FailOpen=60;\nlet W_NewClient=40;\nlet W_NewNetwork=25;\nlet W_HighRiskClient=15;\nlet W_SignInRisk=30;\nlet W_SingleFactor=15;\nlet W_Privileged=25;\nlet W_Grind=15;\nlet W_ServiceAcct=-40;\nlet W_AppPassword=-25;\nlet LegacyInteractive=\nSigninLogs\n|where TimeGenerated>ago(BaselineWindow)\n|where ResultType==\"0\"\n|where ClientAppUsed in~(LegacyAuthClients)\n|extend DevJson=todynamic(DeviceDetail),\nLocJson=todynamic(LocationDetails),\nStsJson=todynamic(Status)\n|project TimeGenerated,UserId,UserPrincipalName,ClientAppUsed,AppDisplayName,\nResourceDisplayName,IPAddress,ResultDescription,ConditionalAccessStatus,\nAuthenticationRequirement,RiskLevelDuringSignIn,RiskState,CorrelationId,Id,\nOS=tostring(DevJson.operatingSystem),\nBrowser=tostring(DevJson.browser),\nDeviceId=tostring(DevJson.deviceId),\nIsCompliant=tostring(DevJson.isCompliant),\nCity=tostring(LocJson.city),\nCountry=tostring(LocJson.countryOrRegion),\nStatusErrorCode=tostring(StsJson.errorCode),\nStatusDetails=tostring(StsJson.additionalDetails),\nSourceTable=\"SigninLogs\";\nlet LegacyNonInteractive=\nAADNonInteractiveUserSignInLogs\n|where TimeGenerated>ago(BaselineWindow)\n|where ResultType==\"0\"\n|where ClientAppUsed in~(LegacyAuthClients)\n|extend DevJson=todynamic(DeviceDetail),\nLocJson=todynamic(LocationDetails),\nStsJson=todynamic(Status)\n|project TimeGenerated,UserId,UserPrincipalName,ClientAppUsed,AppDisplayName,\nResourceDisplayName,IPAddress,ResultDescription,ConditionalAccessStatus,\nAuthenticationRequirement,RiskLevelDuringSignIn,RiskState,CorrelationId,Id,\nOS=tostring(DevJson.operatingSystem),\nBrowser=tostring(DevJson.browser),\nDeviceId=tostring(DevJson.deviceId),\nIsCompliant=tostring(DevJson.isCompliant),\nCity=tostring(LocJson.city),\nCountry=tostring(LocJson.countryOrRegion),\nStatusErrorCode=tostring(StsJson.errorCode),\nStatusDetails=tostring(StsJson.additionalDetails),\nSourceTable=\"AADNonInteractiveUserSignInLogs\";\nlet LegacySlice=materialize(\nunion isfuzzy=true LegacyInteractive,LegacyNonInteractive\n|where UserPrincipalName!in~(KnownServiceUPNs)\n|extend NetworkPrefix=iff(IPAddress contains \":\",\nstrcat(strcat_array(array_slice(split(IPAddress,\":\"),0,2),\":\"),\"::\"),\nstrcat_array(array_slice(split(IPAddress,\".\"),0,2),\".\"))\n);\nlet ClientBaseline=LegacySlice\n|where TimeGenerated between(ago(BaselineWindow).. ago(BaselineCutoff))\n|summarize Hits=count()by UserId,ClientAppUsed\n|where Hits>=MinBaselineHits\n|project UserId,ClientAppUsed;\nlet NetworkBaseline=LegacySlice\n|where TimeGenerated between(ago(BaselineWindow).. ago(BaselineCutoff))\n|summarize Hits=count()by UserId,ClientAppUsed,NetworkPrefix\n|where Hits>=MinBaselineHits\n|project UserId,ClientAppUsed,NetworkPrefix;\nlet RecentLegacy=LegacySlice|where TimeGenerated>ago(DetectionWindow);\nlet NewClientHits=RecentLegacy\n|join kind=leftanti ClientBaseline on UserId,ClientAppUsed\n|extend Signal=\"NewLegacyClient\",FailedPolicy=\"\";\nlet NewNetworkHits=RecentLegacy\n|join kind=leftanti NetworkBaseline on UserId,ClientAppUsed,NetworkPrefix\n|join kind=leftsemi ClientBaseline on UserId,ClientAppUsed\n|where ClientAppUsed in~(HighRiskLegacy)\n|extend Signal=\"LegacyFromNewNet\",FailedPolicy=\"\";\nlet FailOpenHits=\nSigninLogs\n|where TimeGenerated>ago(DetectionWindow)\n|where ResultType==\"0\"\n|where ConditionalAccessStatus=~\"failure\"\n|extend DevJson=todynamic(DeviceDetail),\nLocJson=todynamic(LocationDetails),\nStsJson=todynamic(Status)\n|mv-apply CAP=todynamic(ConditionalAccessPolicies)on(\nwhere tostring(CAP.result)=~\"failure\"\nand isnotempty(CAP.enforcedGrantControls)\nand tostring(CAP.enforcedGrantControls)!has \"Block\"\n|project FailedPolicy=tostring(CAP.displayName)\n)\n|project TimeGenerated,UserId,UserPrincipalName,ClientAppUsed,AppDisplayName,\nResourceDisplayName,IPAddress,ResultDescription,ConditionalAccessStatus,\nAuthenticationRequirement,RiskLevelDuringSignIn,RiskState,CorrelationId,Id,\nOS=tostring(DevJson.operatingSystem),\nBrowser=tostring(DevJson.browser),\nDeviceId=tostring(DevJson.deviceId),\nIsCompliant=tostring(DevJson.isCompliant),\nCity=tostring(LocJson.city),\nCountry=tostring(LocJson.countryOrRegion),\nStatusErrorCode=tostring(StsJson.errorCode),\nStatusDetails=tostring(StsJson.additionalDetails),\nSourceTable=\"SigninLogs\",\nNetworkPrefix=\"\",\nFailedPolicy,\nSignal=\"CAFailOpen\";\nlet GrindBaseline=materialize(\nSigninLogs\n|where TimeGenerated>ago(1d)\n|where ConditionalAccessStatus=~\"failure\"\n|summarize PriorCAFailures=count(),DistinctFailIPs=dcount(IPAddress)by UserId\n);\nlet IdentityContext=materialize(\nIdentityInfo\n|where TimeGenerated>ago(BaselineWindow)\n|summarize arg_max(TimeGenerated,AccountUPN,AccountCreationTime,Department,JobTitle,\nManager,AssignedRoles,IsMFARegistered,IsAccountEnabled,\nIsServiceAccount,UserType)by AccountUPN\n|extend UPNKey=tolower(AccountUPN),\nPrivilegedTarget=array_length(todynamic(AssignedRoles))>0\n|project UPNKey,AccountCreationTime,Department,JobTitle,Manager,AssignedRoles,\nIsMFARegistered,IsAccountEnabled,IsServiceAccount,UserType,PrivilegedTarget\n);\nunion isfuzzy=true NewClientHits,NewNetworkHits,FailOpenHits\n|where StatusErrorCode!in(BenignErrorCodes)\n|extend UPNKey=tolower(UserPrincipalName)\n|lookup kind=leftouter(IdentityContext)on UPNKey\n|lookup kind=leftouter(GrindBaseline)on UserId\n|extend PriorCAFailures=coalesce(PriorCAFailures,0),\nDistinctFailIPs=coalesce(DistinctFailIPs,0)\n|extend W1=iff(Signal==\"CAFailOpen\",W_FailOpen,0),\nW2=iff(Signal==\"NewLegacyClient\",W_NewClient,0),\nW3=iff(Signal==\"LegacyFromNewNet\",W_NewNetwork,0),\nW4=iff(ClientAppUsed in~(HighRiskLegacy),W_HighRiskClient,0),\nW5=iff(tolower(RiskLevelDuringSignIn)in(\"high\",\"medium\"),W_SignInRisk,0),\nW6=iff(AuthenticationRequirement=~\"singleFactorAuthentication\",W_SingleFactor,0),\nW7=iff(PrivilegedTarget==true,W_Privileged,0),\nW8=iff(PriorCAFailures>=GrindThreshold,W_Grind,0),\nW9=iff(IsServiceAccount==true,W_ServiceAcct,0),\nW10=iff(StatusDetails has \"app password\",W_AppPassword,0)\n|summarize\nFirstSeen=min(TimeGenerated),\nTimeGenerated=max(TimeGenerated),\nEventCount=count(),\nSampleIP=take_any(IPAddress),\nIPAddresses=make_set(IPAddress,10),\nCountries=make_set(Country,5),\nCities=make_set(City,5),\nApps=make_set(AppDisplayName,10),\nResources=make_set(ResourceDisplayName,10),\nPolicies=make_set_if(FailedPolicy,isnotempty(FailedPolicy),5),\nDevices=make_set_if(DeviceId,isnotempty(DeviceId),5),\nStatusDetail=take_any(StatusDetails),\nRolesHeld=take_any(AssignedRoles),\nCorrelationId=take_any(CorrelationId),\nSourceTables=make_set(SourceTable,3),\nW1=max(W1),W2=max(W2),W3=max(W3),W4=max(W4),W5=max(W5),\nW6=max(W6),W7=max(W7),W8=max(W8),W9=min(W9),W10=min(W10)\nby UserPrincipalName,UserId,Signal,ClientAppUsed,ConditionalAccessStatus,\nAuthenticationRequirement,Department,JobTitle,Manager,IsMFARegistered,\nIsAccountEnabled,IsServiceAccount,UserType,PrivilegedTarget,\nAccountCreationTime,PriorCAFailures,DistinctFailIPs\n|extend RiskScore=W1+W2+W3+W4+W5+W6+W7+W8+W9+W10\n|where RiskScore>=FireThreshold\n|extend RiskIndicators=trim(@\"\\s\\|\\s*$\",strcat(\niff(W1!=0,\"CAControlFailedButAllowed | \",\"\"),\niff(W2!=0,\"FirstEverLegacyClient | \",\"\"),\niff(W3!=0,\"LegacyFromNewNetwork | \",\"\"),\niff(W4!=0,\"HighRiskLegacyProtocol | \",\"\"),\niff(W5!=0,\"ElevatedSignInRisk | \",\"\"),\niff(W6!=0,\"SingleFactorOnly | \",\"\"),\niff(W7!=0,\"PrivilegedTarget | \",\"\"),\niff(W8!=0,\"PrecededByFailures | \",\"\"),\niff(W9!=0,\"SuppressServiceAcct | \",\"\"),\niff(W10!=0,\"SuppressAppPassword | \",\"\")\n))\n|extend TargetAccountAgeDays=datetime_diff('day',now(),AccountCreationTime),\nName=tostring(split(UserPrincipalName,\"@\")[0]),\nUPNSuffix=tostring(split(UserPrincipalName,\"@\")[1])\n|project\nTimeGenerated,FirstSeen,Signal,RiskScore,RiskIndicators,EventCount,\nUserPrincipalName,Name,UPNSuffix,UserId,\nClientAppUsed,Apps,Resources,Policies,\nConditionalAccessStatus,AuthenticationRequirement,\nIPAddress=SampleIP,IPAddresses,Cities,Countries,Devices,StatusDetail,\nPriorCAFailures,DistinctFailIPs,\nDepartment,JobTitle,Manager,RolesHeld,PrivilegedTarget,\nIsMFARegistered,IsAccountEnabled,IsServiceAccount,UserType,\nTargetAccountAgeDays,CorrelationId,SourceTables\n|sort by RiskScore desc,TimeGenerated desc",
+        "queryFrequency": "PT1H",
+        "queryPeriod": "P14D",
+        "triggerOperator": "GreaterThan",
+        "triggerThreshold": 0,
+        "suppressionDuration": "PT1H",
+        "suppressionEnabled": false,
+        "startTimeUtc": null,
+        "tactics": [
+          "DefenseEvasion",
+          "CredentialAccess"
+        ],
+        "techniques": [
+          "T1556",
+          "T1078",
+          "T1110"
+        ],
+        "subTechniques": [
+          "T1556.009",
+          "T1078.004"
+        ],
+        "alertRuleTemplateName": null,
+        "incidentConfiguration": {
+          "createIncident": true,
+          "groupingConfiguration": {
+            "enabled": true,
+            "reopenClosedIncident": false,
+            "lookbackDuration": "PT5H",
+            "matchingMethod": "Selected",
+            "groupByEntities": [
+              "Account"
+            ],
+            "groupByAlertDetails": null,
+            "groupByCustomDetails": null
+          }
+        },
+        "eventGroupingSettings": {
+          "aggregationKind": "SingleAlert"
+        },
+        "alertDetailsOverride": {
+          "alertDisplayNameFormat": "CA Bypass [{{Signal}}]: {{UserPrincipalName}} via {{ClientAppUsed}}",
+          "alertDescriptionFormat": "Risk flags: {{RiskIndicators}} | Score: {{RiskScore}} | Source IP: {{IPAddress}}"
+        },
+        "customDetails": {
+          "Signal": "Signal",
+          "RiskScore": "RiskScore",
+          "RiskIndicators": "RiskIndicators",
+          "ClientAppUsed": "ClientAppUsed",
+          "Apps": "Apps",
+          "FailedPolicies": "Policies",
+          "AuthRequirement": "AuthenticationRequirement",
+          "PriorCAFailures": "PriorCAFailures",
+          "SourceTables": "SourceTables",
+          "EventCount": "EventCount"
+        },
+        "entityMappings": [
+          {
+            "entityType": "Account",
+            "fieldMappings": [
+              {
+                "identifier": "Name",
+                "columnName": "Name"
+              },
+              {
+                "identifier": "UPNSuffix",
+                "columnName": "UPNSuffix"
+              }
+            ]
+          },
+          {
+            "entityType": "IP",
+            "fieldMappings": [
+              {
+                "identifier": "Address",
+                "columnName": "IPAddress"
+              }
+            ]
+          }
+        ],
+        "sentinelEntitiesMappings": null,
+        "templateVersion": null
+      }
+    }
+  ]
 }

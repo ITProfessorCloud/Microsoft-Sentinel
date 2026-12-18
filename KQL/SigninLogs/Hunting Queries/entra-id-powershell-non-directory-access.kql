@@ -1,42 +1,39 @@
 // =====================================================================
 // Entra ID PowerShell Client - Non-Directory Access Risk
 // =====================================================================
-// Description : Scores every successful token issuance to the retired Entra ID (Azure AD) PowerShell public client
-//               for any audience outside the directory APIs. The module was deprecated on 30 March 2024, lost
-//               support on 30 March 2025 and was switched off during the second half of 2025, so remaining use of
-//               this client id is either a legacy script or an attacker borrowing a pre-consented public client for
-//               token abuse. Weighted signals rank each event by audience sensitivity, first use, Identity
-//               Protection risk, guest status and directory roles, so known relics stay silent while resurrections
-//               and token phishing fire.
+// Description : Scores every successful token issuance to the retired
+//               Entra ID (Azure AD) PowerShell public client for any
+//               audience outside the directory APIs; first use, audience
+//               sensitivity, Identity Protection risk, guest status and
+//               directory roles rank each event so known legacy scripts
+//               stay silent while resurrections and token abuse fire.
 // Type        : Detection
 //
 // Tables      : SigninLogs, AADNonInteractiveUserSignInLogs, IdentityInfo
-// Connectors  : Microsoft Entra ID (both the interactive and non-interactive sign in streams must be enabled); UEBA
-//               (Behavior Analytics) populates IdentityInfo
-// License     : Entra ID P1 for sign in log export. P2 adds the Identity Protection risk signals, which degrade to
-//               silence without it. UEBA is required for IdentityInfo; role and department enrichment degrades to
-//               silence without it
+// Connectors  : Microsoft Entra ID (interactive and non-interactive sign
+//               in streams); UEBA (Behavior Analytics) for IdentityInfo
+// License     : Entra ID P1 for sign in log export; P2 adds Identity
+//               Protection risk signals; UEBA required for IdentityInfo
+//               (risk, role and department signals degrade to silence)
 //
-// Tuning      : - Query period must be P14D - the 14d client usage baseline only resolves if the rule looks back
-//                 that far.
-//               - Run the query for 14 days without the score gate and summarise by UserPrincipalName; migrate what
-//                 you find and add only reviewed identities to TrustedIdentities.
-//               - FireThreshold defaults to 5; a first use of the client fires on its own merit, established
-//                 identities need risk, guest or role evidence stacked on a sensitive audience.
-//               - Extend SensitiveResources with audiences you guard, for example Azure DevOps
-//                 499b84ac-1321-427f-aa17-267ca6975798.
-//               - ClientAppId can be repointed at another legacy public client, but every client needs its own
-//                 DirectoryResources equivalent and its own expected audience review.
+// Tuning      : - Set the rule query period to P14D; the 14d client usage
+//                 baseline only resolves if the rule looks back that far
+//               - TrustedIdentities - reviewed legacy identities only;
+//                 inventory first, migrate what you find
+//               - SensitiveResources - extend with audiences you guard
+//               - FireThreshold - 5 by default; first use fires alone,
+//                 established identities need stacked evidence
 //
-// Known FPs   : - Legacy scripts that hardcode this pre-consented client id to mint ARM or Key Vault tokens -
-//                 established identities score 4 and stay silent; review and migrate rather than trusting them.
-//               - First run of an old runbook by a new engineer - fires once as a first use; that alert is correct,
-//                 investigate and migrate the script.
-//               - Identity Protection medium risk on an established member - scores 4 and stays silent; risk stacks,
-//                 it never carries the alert alone.
+// Known FPs   : - Legacy scripts hardcoding this pre-consented client id
+//                 for ARM or Key Vault tokens - established identities
+//                 score 4 and stay silent
+//               - First run of an old runbook by a new engineer - fires
+//                 once as a first use, which is the intended behaviour
+//               - Identity Protection medium on an established member -
+//                 scores 4; risk stacks, it never carries the alert
 //
 // Author      : Bartosz Wysocki | https://www.itprofessor.cloud
-// Version     : 1.0 | 2026-07-11
+// Version     : 1.1 | 2026-12-17 (first-use guard checks workspace history, not client history; IdentityInfo optional)
 // =====================================================================
 let DetectionWindow = 1h;          // rule runs hourly; only events inside the last run interval are scored
 let BaselineWindow = 14d;          // client usage history depth; must equal the rule query period
@@ -82,14 +79,20 @@ let BaselineUsers = ClientSignIns
     | where TimeGenerated between (ago(BaselineWindow) .. ago(DetectionWindow))
     | distinct UserId
     | extend SeenBefore = true;
-// Guard - the first use signal only fires when the baseline actually holds data
-let HasHistory = toscalar(BaselineUsers | summarize count());
-// Lookup - latest identity snapshot per object id, for role and department enrichment
-let IdentitySnapshot = IdentityInfo
+// Guard - first use only counts once the workspace holds a full baseline of sign-in data.
+// It checks the sign-in tables, not this client: a tenant with zero use of the client is the normal case.
+let HasHistory = toscalar(union isfuzzy=true
+    (SigninLogs | where TimeGenerated between (ago(BaselineWindow) .. ago(BaselineWindow - 1d)) | take 1),
+    (AADNonInteractiveUserSignInLogs | where TimeGenerated between (ago(BaselineWindow) .. ago(BaselineWindow - 1d)) | take 1)
+    | count);
+// Lookup - latest identity snapshot per object id, for role and department enrichment. Fuzzy: empty without UEBA
+let IdentitySnapshot = union isfuzzy=true
+    (datatable(AccountObjectId:string, AssignedRoles:dynamic, Department:string, JobTitle:string)[]),
+    (IdentityInfo
     | where TimeGenerated > ago(IdentityLookback)
     | extend AccountObjectId = tolower(AccountObjectId)
     | summarize arg_max(TimeGenerated, AssignedRoles, Department, JobTitle) by AccountObjectId
-    | project AccountObjectId, AssignedRoles, Department, JobTitle;
+    | project AccountObjectId, AssignedRoles, Department, JobTitle);
 // Main pipeline - one row per identity, audience and source address, scored on positive evidence only
 ClientSignIns
 | where TimeGenerated > ago(DetectionWindow)

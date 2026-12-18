@@ -1,37 +1,39 @@
 // =====================================================================
 // Suspicious Guest Invitation Activity
 // =====================================================================
-// Description : Detects successful external guest invitations where the combination of inviter state and invitation
-//               shape indicates possible account abuse, insider staging or unwanted external persistence, instead of
-//               alerting on every first-time inviter. Weighted signals cover the inviter being a guest account,
-//               risky sign-ins by the inviter within the last day, invitations landing on consumer mail domains,
-//               invitation bursts, a newly created inviter account, and the inviter not having invited anyone in the
-//               prior 14 days. An alert fires only when the accumulated RiskScore reaches the FireThreshold.
+// Description : Scores successful external guest invitations on inviter
+//               state (guest inviter, risky sign-ins, newly created
+//               account, first-time inviter) and invitation shape
+//               (consumer mail destination, volume burst); routine
+//               first-time corporate invitations stay below threshold.
 // Type        : Detection
 //
-// Tables      : AuditLogs, SigninLogs, IdentityInfo
-// Connectors  : Microsoft Entra ID (Audit Logs, Sign-in Logs); UEBA enabled for IdentityInfo
-// License     : Entra ID P1 for log export; P2 adds the risky sign-in signal; UEBA adds inviter directory context
-//               and the account age signal
+// Tables      : AuditLogs, SigninLogs, AADNonInteractiveUserSignInLogs, IdentityInfo (optional)
+// Connectors  : Microsoft Entra ID (Audit Logs, Sign-in Logs); UEBA for IdentityInfo (enrichment only)
+// License     : Entra ID P1 for log export; P2 adds the risky sign-in signal
 //
-// Tuning      : - Query period must be P14D - the 14d inviter baseline and identity lookups only resolve if the rule
-//                 looks back that far.
-//               - DetectionWindow must match the rule frequency (PT1H) so each invitation is scored once.
-//               - BurstThreshold controls the invitation volume treated as a burst; raise it for tenants with heavy
-//                 B2B onboarding.
-//               - FreeMailDomains should be extended with the consumer providers your user base actually uses.
-//               - FireThreshold at 5 means guest inviters and risky inviters alert alone while soft signals must
-//                 stack.
+// Tuning      : - Set the rule query period to P14D; the 14d inviter
+//                 baseline only resolves if the rule looks back that far
+//               - DetectionWindow - must match the rule frequency (PT1H)
+//               - IngestionDelay - the window ends this far back so late audit
+//                 events are scored once; AuditLogs p99 lag is around 10 minutes
+//               - BurstThreshold - invitation volume treated as a burst
+//               - FreeMailDomains - extend with regional consumer providers
+//               - FireThreshold - 5 lets serious signals alert alone
 //
-// Known FPs   : - Recruiters and events teams inviting candidates on consumer mailboxes alert once on their first
-//                 invitation, then drop into the baseline and stay silent.
-//               - Onboarding waves produce a burst signal only, which stays below threshold for established
-//                 inviters.
+// Known FPs   : - Recruiters inviting candidates on consumer mailboxes
+//                 alert once, then join the baseline and stay silent
+//               - Onboarding waves score burst only and stay silent for
+//                 established inviters
 //
 // Author      : Bartosz Wysocki | https://www.itprofessor.cloud
-// Version     : 1.0 | 2026-07-24
+// Version     : 1.1 | 2026-12-17
 // =====================================================================
+// Tuning variables
 let DetectionWindow = 1h;        // must match the rule frequency so each invitation is scored once
+let IngestionDelay = 15m;        // the window ends this far back, so audit events that arrive late are still scored once
+let DetectionEnd = ago(IngestionDelay);               // derived, do not edit
+let DetectionStart = DetectionEnd - DetectionWindow;  // derived, do not edit
 let BaselineWindow = 14d;        // must match the rule query period; platform cap is P14D
 let BurstWindow = 1d;            // window for counting invitation volume per inviter
 let BurstThreshold = 5;          // invitations within BurstWindow treated as a burst
@@ -53,7 +55,7 @@ let Invites = materialize(
     | where TimeGenerated > ago(BaselineWindow)
     | where OperationName =~ "Invite external user"
     | where Result =~ "success"
-    | extend InviterUPN = tostring(parse_json(tostring(InitiatedBy.user)).userPrincipalName),
+    | extend InviterUPN = tolower(tostring(parse_json(tostring(InitiatedBy.user)).userPrincipalName)),
              InviterId = tostring(parse_json(tostring(InitiatedBy.user)).id),
              InviterIP = tostring(parse_json(tostring(InitiatedBy.user)).ipAddress)
     | where isnotempty(InviterUPN)
@@ -67,26 +69,39 @@ let Invites = materialize(
 );
 // Accounts that already invited guests before the current detection window
 let KnownInviters = Invites
-    | where TimeGenerated between (ago(BaselineWindow) .. ago(DetectionWindow))
+    | where TimeGenerated < DetectionStart
     | distinct InviterUPN;
 // Invitation volume per inviter over the burst window
 let BurstCounts = Invites
     | where TimeGenerated > ago(BurstWindow)
     | summarize InvitesLast24h = count() by InviterUPN;
-// Inviters with risky sign-ins; empty without Entra ID P2, which silences the signal
-let RiskyInviters = SigninLogs
+// Inviters with risky sign-ins, interactive or not; empty without Entra ID P2, which silences the signal
+let RiskyInviters = union isfuzzy=true SigninLogs, AADNonInteractiveUserSignInLogs
     | where TimeGenerated > ago(RiskLookback)
     | where RiskLevelDuringSignIn in~ ("medium", "high")
-    | summarize RiskySignIns = count() by UserPrincipalName;
-// Latest directory snapshot per account for inviter context
-let InviterIdentity = IdentityInfo
+    | summarize RiskySignIns = count() by UserPrincipalName = tolower(UserPrincipalName);
+// Accounts created inside the baseline, from the directory audit trail (no UEBA needed)
+let NewAccounts = AuditLogs
+    | where TimeGenerated > ago(BaselineWindow)
+    | where OperationName =~ "Add user" and Result =~ "success"
+    | mv-apply Target = TargetResources on (
+        where tostring(Target.type) =~ "User"
+        | project CreatedUPN = tolower(tostring(Target.userPrincipalName))
+        )
+    | where isnotempty(CreatedUPN)
+    | summarize AccountCreated = min(TimeGenerated) by CreatedUPN;
+// Latest directory snapshot per account for inviter context. The fuzzy union keeps the rule
+// running without UEBA; the guest check also reads #EXT# in the UPN, so it still works.
+let InviterIdentity = union isfuzzy=true
+    (datatable(TimeGenerated:datetime, AccountUPN:string, Department:string, JobTitle:string,
+               AssignedRoles:dynamic, UserType:string)[]),
+    (IdentityInfo | where TimeGenerated > ago(IdentityLookback))
     | where TimeGenerated > ago(IdentityLookback)
-    | summarize arg_max(TimeGenerated, Department, JobTitle, AssignedRoles, UserType) by AccountUPN
-    | extend AccountCreated = column_ifexists("CreatedDateTime", datetime(null))
+    | summarize arg_max(TimeGenerated, Department, JobTitle, AssignedRoles, UserType) by AccountUPN = tolower(AccountUPN)
     | project AccountUPN, InviterDepartment = Department, InviterJobTitle = JobTitle,
-              InviterRoles = tostring(AssignedRoles), InviterType = UserType, AccountCreated;
+              InviterRoles = tostring(AssignedRoles), InviterType = UserType;
 Invites
-| where TimeGenerated > ago(DetectionWindow)
+| where TimeGenerated >= DetectionStart and TimeGenerated < DetectionEnd
 | extend IsFreeMail = GuestDomain in~ (FreeMailDomains)
 | extend SampleRank = toint(IsFreeMail)
 | summarize StartTime = min(TimeGenerated), EndTime = max(TimeGenerated),
@@ -99,6 +114,7 @@ Invites
 | join kind=leftouter (InviterIdentity) on $left.InviterUPN == $right.AccountUPN
 | join kind=leftouter (RiskyInviters) on $left.InviterUPN == $right.UserPrincipalName
 | join kind=leftouter (BurstCounts) on InviterUPN
+| join kind=leftouter (NewAccounts) on $left.InviterUPN == $right.CreatedUPN
 | extend RiskySignIns = coalesce(RiskySignIns, 0), InvitesLast24h = coalesce(InvitesLast24h, 0)
 | extend IsGuestInviter = InviterType =~ "Guest" or InviterUPN has "#EXT#"
 | extend IsRiskyInviter = RiskySignIns > 0

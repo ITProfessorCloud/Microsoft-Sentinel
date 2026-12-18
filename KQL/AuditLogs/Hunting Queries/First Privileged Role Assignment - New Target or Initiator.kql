@@ -12,18 +12,23 @@
 //
 // Tuning      : - PrivilegedRoles list - controls which role names trigger the rule; add/remove per your Tier-1 definition
 //               - CriticalRoles list - subset that sets CriticalRoleAssigned flag; align with your Tier-0 boundary
-//               - LookbackWindow variables (ago(14d), ago(1h), ago(2h)) - adjust baseline and detection windows
+//               - DetectionWindow (1h) must match the rule frequency; BaselineWindow (14d) must fit the query period
+//               - PimMatchWindow (10m) - how far back a PIM request can sit before the directory assignment it caused
 //               - TargetAccountAgeDays < 7 threshold - lower to catch older accounts, raise to reduce noise
 //               - IsFirstTimeInitiator logic - remove if first-time initiator signal produces excessive FPs
 //
 // Known FPs   : - Legitimate role grants by IAM/IT teams during provisioning or offboarding - validate against change tickets
 //               - Break-glass or emergency access account activations - exclude known break-glass UPNs
-//               - MS-PIM initiated automated assignments - handled by PimRequesters join; verify if Initiator still shows MS-PIM
+//               - MS-PIM initiated assignments - the requester is recovered by matching the PIM request on target user and role;
+//                 PIM activations of an existing eligible role are dropped
 //               - Automated provisioning tools or HR-sync apps granting roles as service principals - baseline clears over 14 days
 //
 // Author      : Bartosz Wysocki | https://www.itprofessor.cloud
-// Version     : 1.0 | 2026-06-14
+// Version     : 1.1 | 2026-12-17
 // =====================================================================
+let DetectionWindow = 1h;
+let BaselineWindow = 14d;
+let PimMatchWindow = 10m;
 let PrivilegedRoles = dynamic([
 "Global Administrator",
 "Privileged Role Administrator",
@@ -60,10 +65,14 @@ let RoleAssignments = (start:datetime, end:datetime) {
     | where AADOperationType in ("Assign", "AssignEligibleRole")
     | where ActivityDisplayName has_any ("Add eligible member to role", "Add member to role")
     | where ResultType =~ "success" or Result =~ "success"
+    // The Role target's object id is also on the matching PIM request event
+    | mv-apply R = TargetResources on (
+        summarize RoleObjectId = take_anyif(tolower(tostring(R.id)), tostring(R.type) =~ "Role")
+    )
     | mv-apply TargetResource = TargetResources on (
         where TargetResource.type in~ ("User", "ServicePrincipal")
         | extend
-            TargetId = tostring(TargetResource.id),
+            TargetId = tolower(tostring(TargetResource.id)),
             TargetType = tostring(TargetResource.type),
             Target = iff(TargetResource.type =~ "ServicePrincipal", tostring(TargetResource.displayName), tostring(TargetResource.userPrincipalName)),
             props = TargetResource.modifiedProperties
@@ -75,45 +84,64 @@ let RoleAssignments = (start:datetime, end:datetime) {
     | where AssignedRoleName in~ (PrivilegedRoles)
 };
 // Historical leg: only the columns the anti-join needs
-let HistoricalAssignments = RoleAssignments(ago(14d), ago(1h))
+let HistoricalAssignments = RoleAssignments(ago(BaselineWindow), ago(DetectionWindow))
     | distinct TargetId, AssignedRoleName;
-// 14-day baseline of who assigns privileged roles
-let InitiatorHistory = AuditLogs
-    | where TimeGenerated > ago(14d)
-    | where Category =~ "RoleManagement"
-    | where AADOperationType in ("Assign", "AssignEligibleRole")
-    | where ActivityDisplayName has_any ("Add eligible member to role", "Add member to role")
-    | extend InitiatingUserPrincipalName = tostring(InitiatedBy.user.userPrincipalName)
-    | where isnotempty(InitiatingUserPrincipalName)
-    | summarize HistoricalAssignmentCount = count(), FirstSeenAssigning = min(TimeGenerated), LastSeenAssigning = max(TimeGenerated) by InitiatingUserPrincipalName;
-let IdentityContext = IdentityInfo
-    | where TimeGenerated > ago(14d)
-    | summarize arg_max(TimeGenerated, *) by AccountUPN
-    | project AccountUPN, AccountCreationTime, Department, JobTitle, Manager, AssignedRoles, IsMFARegistered, IsAccountEnabled, IsServiceAccount, EntityRiskScore, UserType;
-// Recover the human requester behind MS-PIM initiated assignments
-let PimRequesters = AuditLogs
-    | where TimeGenerated > ago(2h)
-    | where Category =~ "RoleManagement"
-    | where OperationName has "PIM" and OperationName has "requested"
+// PIM requests (assignments and activations). PIM logs these with a different CorrelationId from the
+// Core Directory assignment they cause, so they are matched on target user and role object id instead.
+let PimRequests = (start:datetime, end:datetime) {
+    AuditLogs
+    | where TimeGenerated between (start .. end)
+    | where LoggedByService =~ "PIM"
+    | where OperationName has "member to role" and OperationName has "requested"
+    | mv-apply R = TargetResources on (
+        summarize
+            PimUserId = take_anyif(tolower(tostring(R.id)), tostring(R.type) =~ "User"),
+            RoleObjectId = take_anyif(tolower(tostring(R.id)), tostring(R.type) =~ "Role"),
+            PimRoleName = take_anyif(tostring(R.displayName), tostring(R.type) =~ "Role")
+    )
     | extend RequestedBy = tostring(InitiatedBy.user.userPrincipalName)
-    | where isnotempty(RequestedBy) and isnotempty(CorrelationId)
-    | distinct CorrelationId, RequestedBy;
-RoleAssignments(ago(1h), now())
+    | extend IsActivation = OperationName has "activation"
+    | project PimTime = TimeGenerated, PimUserId, RoleObjectId, PimRoleName, RequestedBy, PimOperation = OperationName, IsActivation
+};
+// Who has handed out a privileged role before this run: direct grants plus PIM requests.
+// Stops where the detection window starts, so a grant can't be its own history.
+let InitiatorHistory = union
+    (RoleAssignments(ago(BaselineWindow), ago(DetectionWindow))
+        | project TimeGenerated, InitiatorKey = tolower(tostring(InitiatedBy.user.userPrincipalName))),
+    (PimRequests(ago(BaselineWindow), ago(DetectionWindow))
+        | where not(IsActivation) and PimRoleName in~ (PrivilegedRoles)
+        | project TimeGenerated = PimTime, InitiatorKey = tolower(RequestedBy))
+    | where isnotempty(InitiatorKey)
+    | summarize HistoricalAssignmentCount = count(), FirstSeenAssigning = min(TimeGenerated), LastSeenAssigning = max(TimeGenerated) by InitiatorKey;
+let IdentityContext = IdentityInfo
+    | where TimeGenerated > ago(BaselineWindow)
+    | summarize arg_max(TimeGenerated, *) by AccountObjectId
+    | project AccountObjectId = tolower(AccountObjectId), AccountUPN, AccountCreationTime, Department, JobTitle, Manager, AssignedRoles, IsMFARegistered, IsAccountEnabled, IsServiceAccount, EntityRiskScore, UserType;
+// Latest PIM request per target user and role, for the run being evaluated
+let RecentPimRequests = PimRequests(ago(DetectionWindow + PimMatchWindow), now())
+    | summarize arg_max(PimTime, *) by PimUserId, RoleObjectId;
+RoleAssignments(ago(DetectionWindow), now())
 | join kind=leftanti HistoricalAssignments on TargetId, AssignedRoleName
-| extend AssignmentType = iff(AADOperationType =~ "AssignEligibleRole", "Eligible", "Active")
+// Entra logs eligible grants as AADOperationType "Assign" too; the operation name is what differs
+| extend AssignmentType = iff(OperationName =~ "Add eligible member to role", "Eligible", "Active")
 | extend InitiatingAppName = tostring(InitiatedBy.app.displayName)
 | extend InitiatingAppServicePrincipalId = tostring(InitiatedBy.app.servicePrincipalId)
 | extend InitiatingUserPrincipalName = tostring(InitiatedBy.user.userPrincipalName)
 | extend InitiatingAadUserId = tostring(InitiatedBy.user.id)
 | extend InitiatingIpAddress = tostring(iff(isnotempty(InitiatedBy.user.ipAddress), InitiatedBy.user.ipAddress, InitiatedBy.app.ipAddress))
 | extend Initiator = iif(isnotempty(InitiatingAppName), InitiatingAppName, InitiatingUserPrincipalName)
-| join kind=leftouter PimRequesters on CorrelationId
+| join kind=leftouter RecentPimRequests on $left.TargetId == $right.PimUserId, RoleObjectId
+| extend PimMatched = isnotempty(PimUserId) and PimTime between ((TimeGenerated - PimMatchWindow) .. (TimeGenerated + 1m))
+| extend RequestedBy = iff(PimMatched, RequestedBy, "")
+// An activation of a role the user is already eligible for is not a new assignment
+| where not(PimMatched and IsActivation)
 | extend Initiator = iff(Initiator in ("MS-PIM", "MS-PIM-Fairfax") and isnotempty(RequestedBy), RequestedBy, Initiator)
 | extend InitiatingUserPrincipalName = iff(isempty(InitiatingUserPrincipalName) and isnotempty(RequestedBy), RequestedBy, InitiatingUserPrincipalName)
-| join kind=leftouter InitiatorHistory on InitiatingUserPrincipalName
+| extend InitiatorKey = tolower(InitiatingUserPrincipalName)
+| join kind=leftouter InitiatorHistory on InitiatorKey
 | extend IsFirstTimeInitiator = isnull(HistoricalAssignmentCount) or HistoricalAssignmentCount == 0
 | extend HistoricalAssignmentCount = coalesce(HistoricalAssignmentCount, 0)
-| join kind=leftouter IdentityContext on $left.Target == $right.AccountUPN
+| join kind=leftouter IdentityContext on $left.TargetId == $right.AccountObjectId
 | extend TargetAccountAgeDays = datetime_diff('day', now(), AccountCreationTime)
 | extend TargetDepartment = Department
 | extend TargetJobTitle = JobTitle
@@ -126,8 +154,9 @@ RoleAssignments(ago(1h), now())
 | extend TargetUserType = UserType
 | join kind=leftouter (
     IdentityContext
-    | project InitiatorAccountUPN = AccountUPN, InitiatorDepartment = Department, InitiatorJobTitle = JobTitle, InitiatorCurrentRoles = tostring(AssignedRoles), InitiatorMFARegistered = IsMFARegistered, InitiatorEntityRiskScore = tostring(EntityRiskScore)
-) on $left.InitiatingUserPrincipalName == $right.InitiatorAccountUPN
+    | extend InitiatorKey = tolower(AccountUPN)
+    | project InitiatorKey, InitiatorDepartment = Department, InitiatorJobTitle = JobTitle, InitiatorCurrentRoles = tostring(AssignedRoles), InitiatorMFARegistered = IsMFARegistered, InitiatorEntityRiskScore = tostring(EntityRiskScore)
+) on InitiatorKey
 | extend TargetName = tostring(split(Target, '@', 0)[0])
 | extend TargetUPNSuffix = tostring(split(Target, '@', 1)[0])
 | extend InitiatedByName = tostring(split(InitiatingUserPrincipalName, '@', 0)[0])
@@ -160,5 +189,5 @@ RoleAssignments(ago(1h), now())
     InitiatorDepartment, InitiatorJobTitle, InitiatorCurrentRoles,
     InitiatorMFARegistered, InitiatorEntityRiskScore,
     IsFirstTimeInitiator, HistoricalAssignmentCount, FirstSeenAssigning, LastSeenAssigning,
-    RiskIndicators, CorrelationId, LoggedByService, Result
+    RiskIndicators, PimOperation, CorrelationId, LoggedByService, Result
 | sort by TimeGenerated desc

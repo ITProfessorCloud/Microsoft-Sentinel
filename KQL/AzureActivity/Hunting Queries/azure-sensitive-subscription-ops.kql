@@ -1,36 +1,37 @@
 // =====================================================================
 // Sensitive Subscription Operations - Behavioural
 // =====================================================================
-// Description : Detects sensitive Azure control-plane operations (disk snapshots, disk and snapshot SAS exports,
-//               storage key listing, NSG writes) performed by a caller outside their own pattern: a caller with no
-//               sensitive-op history, a first-time operation for a known caller, a new source address, several
-//               operation classes in one window, or a burst. A single event qualifies, because the attacks these
-//               operations enable need exactly one. Routine automation, backup snapshots and IaC pipelines carry
-//               their own history and score zero, and callers who change addresses constantly are exempt from the
-//               new-address signal rather than allowed to spam it.
+// Description : Detects sensitive Azure control-plane operations (disk snapshots, disk and
+//               snapshot SAS exports, storage key listing, NSG writes) performed by a caller
+//               outside their own pattern: a caller with no sensitive-op history, a first-time
+//               operation for a known caller, a new source address, several operation classes
+//               in one window, or a burst. A single event qualifies, because the attacks these
+//               operations enable need exactly one. Routine automation, backup snapshots and
+//               IaC pipelines carry their own history and score zero.
 // Type        : Detection
 //
 // Tables      : AzureActivity, IdentityInfo, AADServicePrincipalSignInLogs, AADManagedIdentitySignInLogs
-// Connectors  : Azure Activity; Microsoft Entra ID (ServicePrincipal and ManagedIdentity sign-in logs); Microsoft
-//               Sentinel UEBA (IdentityInfo)
-// License     : Microsoft Sentinel; Azure Activity is free ingestion. UEBA and the sign-in tables only enrich
-//               (names, roles, department); every signal reads AzureActivity
+// Connectors  : Azure Activity (AzureActivity), Microsoft Entra ID (ServicePrincipal and
+//               ManagedIdentity sign-in logs), Microsoft Sentinel UEBA (IdentityInfo)
+// License     : Microsoft Sentinel; Azure Activity is free ingestion. UEBA and the sign-in
+//               tables only enrich (names, roles, department); every signal reads AzureActivity
 //
-// Tuning      : - Query period must be P14D - the 14d baselines only resolve if the rule looks back that far.
-//               - SensitiveOps - the operation list; extend from the resource provider operations reference, it runs
-//                 to thousands.
-//               - BurstFloor - operations in one window that count as a burst.
-//               - IpChurnCap - callers with more historical addresses than this are IP churners; the new-address
-//                 signal is disabled for them.
-//               - BusinessStart / BusinessEnd - local working hours; TimeGenerated is UTC.
+// Tuning      : - Set the rule query period to P14D; the 14d baselines only resolve if the rule looks back that far
+//               - SensitiveOps - the operation list; resource provider operations run to thousands,
+//                 extend from https://learn.microsoft.com/azure/role-based-access-control/resource-provider-operations
+//               - BurstFloor - operations in one window that count as a burst
+//               - IpChurnCap - callers with more historical addresses than this are IP churners and
+//                 the new-address signal is disabled for them
+//               - BusinessStart / BusinessEnd - local working hours; TimeGenerated is UTC, shift to your tenant
 //
-// Known FPs   : - Azure Backup and snapshot tooling: nightly bursts with history score two and stay silent.
-//               - IaC pipelines writing NSGs on every deploy: history and fixed runners, score zero.
-//               - A new operator's first sensitive operation fires once on NewCallerIdentity; one look per new pair
-//                 of hands on sensitive controls is the point.
+// Known FPs   : - Azure Backup and snapshot tooling: nightly bursts that match their own history score zero
+//               - IaC pipelines writing NSGs on every deploy: history and fixed runners, score zero
+//               - A new operator's first sensitive operation fires once on NewCallerIdentity;
+//                 one look per new pair of hands on sensitive controls is the point
 //
 // Author      : Bartosz Wysocki | https://www.itprofessor.cloud
-// Version     : 1.0 | 2026-07-05
+// Version     : 1.1 | 2026-12-17 (burst, multi-class and off-hours judged against the caller's own history;
+//               SP names resolved by object ID; platform callers typed separately)
 // =====================================================================
 let DetectionWindow = 1h;
 let BaselineLookback = 14d;       // per-caller history: known operations and known addresses
@@ -66,7 +67,11 @@ let SensitiveActivity = materialize(AzureActivity
     | where ActivityStatusValue in~ ("Success", "Succeeded")   // both spellings appear across API versions
     | extend Caller = tolower(Caller)
     | where isnotempty(Caller)
-    | extend CallerType = iff(Caller has "@", "User", "App")
+    // AzureActivity logs service principals and managed identities by object ID; resource
+    // providers (Microsoft.RecoveryServices, Microsoft.Advisor) log their own name
+    | extend CallerType = case(Caller has "@", "User",
+                               Caller matches regex @"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", "App",
+                               "Platform")
     | extend OpClass = case(
         OpName has "begingetaccess", "DiskExport",
         OpName has "snapshots", "Snapshot",
@@ -78,12 +83,22 @@ let SensitiveActivity = materialize(AzureActivity
 );
 let WindowEvents = SensitiveActivity | where TimeGenerated > ago(DetectionWindow);
 let History = SensitiveActivity | where TimeGenerated <= ago(DetectionWindow);
-// The caller's known ground: operations they have performed before and addresses they have used
+// The caller's known ground: operations they have performed before, addresses they have used,
+// and the shape of their busiest hour (volume, classes, off-hours), so a nightly job's habits
+// are part of its own baseline
+let CallerHourly = History
+    | summarize HourOps = count(), HourClasses = dcount(OpClass), HourOffHours = countif(OffHoursEvent)
+      by Caller, bin(TimeGenerated, 1h)
+    | summarize HistMaxHourlyOps = max(HourOps), HistMaxHourlyClasses = max(HourClasses),
+                HistOffHours = sum(HourOffHours) > 0
+      by Caller;
 let CallerHistory = History
     | summarize HistOps = make_set(OpName, 50),
                 HistIpSet = make_set(CallerIpAddress, 200),
                 HistIpCount = dcount(CallerIpAddress)
-      by Caller;
+      by Caller
+    | join kind=leftouter CallerHourly on Caller
+    | project-away Caller1;
 // Human caller context
 let IdentityContext = IdentityInfo
     | where TimeGenerated > ago(IdentityLookback)
@@ -91,7 +106,7 @@ let IdentityContext = IdentityInfo
 // Display names for app callers: service principals by AppId, managed identities by object id
 let SpNames = AADServicePrincipalSignInLogs
     | where TimeGenerated > ago(SpLookback)
-    | summarize SpName = take_any(ServicePrincipalName) by AppId = tolower(AppId);
+    | summarize SpName = take_any(ServicePrincipalName) by ServicePrincipalId = tolower(ServicePrincipalId);
 let MiNames = AADManagedIdentitySignInLogs
     | where TimeGenerated > ago(SpLookback)
     | where isnotempty(ServicePrincipalName) and isnotempty(ServicePrincipalId)
@@ -120,7 +135,7 @@ WindowEvents
   by Caller, CallerType, CallerIpAddress
 | join kind=leftouter CallerHistory on Caller
 | join kind=leftouter IdentityContext on $left.Caller == $right.AccountUPN
-| join kind=leftouter SpNames on $left.Caller == $right.AppId
+| join kind=leftouter SpNames on $left.Caller == $right.ServicePrincipalId
 | join kind=leftouter MiNames on $left.Caller == $right.ServicePrincipalId
 | extend HasHistory = isnotnull(HistIpCount)
 | extend HistOps = iff(isnull(HistOps), dynamic([]), HistOps)
@@ -133,9 +148,9 @@ WindowEvents
 | extend sNewCaller = not(HasHistory)
 | extend sFirstTimeOp = HasHistory and array_length(NewOpsForCaller) > 0
 | extend sNewSourceIp = HasHistory and HistIpCount <= IpChurnCap and array_length(NewIps) > 0
-| extend sMultiClass = DistinctClasses >= 2
-| extend sBurst = OpCount >= BurstFloor
-| extend sOffHours = OffHoursCount > 0
+| extend sMultiClass = DistinctClasses >= 2 and DistinctClasses > coalesce(HistMaxHourlyClasses, 0)
+| extend sBurst = OpCount >= BurstFloor and OpCount > coalesce(HistMaxHourlyOps, 0)
+| extend sOffHours = OffHoursCount > 0 and not(coalesce(HistOffHours, false))
 | extend RiskScore =
       iff(sDiskExport, W_DiskExport, 0)
     + iff(sNewCaller, W_NewCaller, 0)
@@ -146,6 +161,7 @@ WindowEvents
     + iff(sOffHours, W_OffHours, 0)
 | where RiskScore >= FireThreshold
 | extend Name = tostring(split(Caller, "@", 0)[0]), UPNSuffix = tostring(split(Caller, "@", 1)[0])
+| extend AadUserId = iff(CallerType == "App", Caller, "")
 | extend Risk_1 = iff(sDiskExport, "DiskExportAccess", "")
 | extend Risk_2 = iff(sNewCaller, "NewCallerIdentity", "")
 | extend Risk_3 = iff(sFirstTimeOp, "FirstTimeOperation", "")
@@ -164,7 +180,7 @@ WindowEvents
 ))
 | project
     StartTime, EndTime, RiskScore, RiskIndicators,
-    Caller, CallerName, Name, UPNSuffix, CallerType, PrimaryIp, IpSet, NewIps, HistIpCount,
+    Caller, CallerName, Name, UPNSuffix, AadUserId, CallerType, PrimaryIp, IpSet, NewIps, HistIpCount,
     OpCount, SnapshotCount, ExportCount, ListKeysCount, NsgWriteCount, DistinctClasses,
     Operations, NewOpsForCaller, Subscriptions, ResourceGroups, ResourceIdsSample,
     TargetResourceId, CorrelationIds, CallerRoles, Department, UserType, OffHoursCount

@@ -21,17 +21,17 @@
 //               - BusinessStart / BusinessEnd - local working hours; TimeGenerated is UTC, shift to your tenant
 //               - SensitiveRoles - the roles whose grant to a new account, or deletion, you treat as high impact
 //               - For slow bursts that split across runs, widen DetectionWindow past the run frequency
-//               - To close the PIM path, add "Add eligible member to role" handling to the follow-on lookup
+//               - RoleFollowWindow - how long after creation a sensitive role grant still counts as follow-on
 //
 // Known FPs   : - Nightly directory sync provisioning new starters - the initiator is a known provisioner, suppressed
 //               - Manual end of month deprovisioning by help desk - add those operators to ApprovedProvisioners or raise the delete threshold
 //               - Governed onboarding that assigns an admin role via an access package - validate and exclude the governance principal if legitimate
 //
 // Author      : Bartosz Wysocki | https://www.itprofessor.cloud
-// Version     : 1.0 | 2026-06-30
+// Version     : 1.1 | 2026-12-17 | follow-on matched across runs; PIM-eligible grants; deleted-UPN prefix stripped
 // =====================================================================
 let DetectionWindow = 1h;
-let RoleFollowWindow = 1h;        // a new account gaining a sensitive role inside this window reads as backdoor follow-on
+let RoleFollowWindow = 24h;       // a sensitive role granted this soon after the account was created reads as backdoor follow-on
 let IdentityLookback = 14d;       // IdentityInfo for last known roles on a deleted account
 let HistoryLookback = 14d;        // creation history, used to flag an initiator whose own account is recent
 let BulkCreateThreshold = 5;      // distinct accounts created by one non-provisioner initiator
@@ -65,20 +65,45 @@ let ApprovedProvisioners = dynamic([
 // "Okta Provisioning Agent",
 // "Workday Inbound Provisioning"
 ]);
-// Sensitive roles granted to a principal inside the follow-on window, one row per principal object id
-let SensitiveRoleGrants = AuditLogs
-    | where TimeGenerated > ago(RoleFollowWindow)
-    | where OperationName =~ "Add member to role"
+// Accounts created recently enough for a role granted in this window to count as follow-on
+let RecentCreations = AuditLogs
+    | where TimeGenerated > ago(RoleFollowWindow + DetectionWindow)
+    | where OperationName =~ "Add user"
     | where Result =~ "success"
-    | mv-expand TargetResources
-    | where tostring(TargetResources.type) =~ "User"
-    | extend GrantedId = tostring(TargetResources.id)
-    | mv-apply mp = TargetResources.modifiedProperties on (
+    | mv-apply tr = TargetResources on (
+        where tostring(tr.type) =~ "User"
+        | project NewId = tostring(tr.id)
+      )
+    | summarize CreatedTime = min(TimeGenerated) by NewId;
+// Sensitive roles granted in this window to an account created up to RoleFollowWindow earlier.
+// Evaluated on the grant, so a role added in the run after the creation is still caught.
+// Active and PIM-eligible assignments both count.
+let PrivFollowOns = AuditLogs
+    | where TimeGenerated > ago(DetectionWindow)
+    | where OperationName in~ ("Add member to role", "Add eligible member to role")
+    | where Result =~ "success"
+    | extend InitiatorUPN = tolower(tostring(InitiatedBy.user.userPrincipalName))
+    | extend InitiatorApp = tostring(InitiatedBy.app.displayName)
+    | extend Initiator = iff(isnotempty(InitiatorUPN), InitiatorUPN, InitiatorApp)
+    | extend InitiatorType = iff(isnotempty(InitiatorUPN), "User", "App")
+    | extend InitiatorIp = iff(isnotempty(tostring(InitiatedBy.user.ipAddress)), tostring(InitiatedBy.user.ipAddress), tostring(InitiatedBy.app.ipAddress))
+    | where isnotempty(Initiator)
+    | mv-apply tr = TargetResources on (
+        where tostring(tr.type) =~ "User"
+        | project TargetUPN = tolower(tostring(tr.userPrincipalName)),
+                  TargetId = tostring(tr.id),
+                  TargetName = tostring(tr.displayName),
+                  Props = tr.modifiedProperties
+      )
+    | mv-apply mp = Props on (
         where tostring(mp.displayName) =~ "Role.DisplayName"
         | project RoleName = trim('"', tostring(mp.newValue))
       )
     | where RoleName in~ (SensitiveRoles)
-    | summarize SensitiveRolesGranted = make_set(RoleName) by GrantedId;
+    | join kind=inner RecentCreations on $left.TargetId == $right.NewId
+    | where TimeGenerated - CreatedTime between (0s .. RoleFollowWindow)
+    | extend Operation = "PrivGrant"
+    | project TimeGenerated, Operation, Initiator, InitiatorType, InitiatorApp, InitiatorIp, TargetUPN, TargetId, TargetName, RoleName;
 // Last known identity context, keyed on object id so a deleted account still resolves
 let IdentityContext = IdentityInfo
     | where TimeGenerated > ago(IdentityLookback)
@@ -108,25 +133,27 @@ let AccountEvents = AuditLogs
     | where isnotempty(Initiator)
     | mv-apply tr = TargetResources on (
         where tostring(tr.type) =~ "User"
-        | project TargetUPN = tolower(tostring(tr.userPrincipalName)),
+        // Deleted users carry their object id (32 hex chars) in front of the UPN; strip it
+        | project TargetUPN = tolower(extract(@"(?i)^([a-f0-9]{32})?_?(.+)$", 2, tostring(tr.userPrincipalName))),
                   TargetId = tostring(tr.id),
                   TargetName = tostring(tr.displayName)
       )
-    | extend HourOfDay = datetime_part("Hour", TimeGenerated)
-    | extend OffHoursEvent = HourOfDay < BusinessStart or HourOfDay >= BusinessEnd or dayofweek(TimeGenerated) in (0d, 6d);
+    | project TimeGenerated, Operation, Initiator, InitiatorType, InitiatorApp, InitiatorIp, TargetUPN, TargetId, TargetName, RoleName = "";
 // Tag each event with privilege context, then score per initiator
-AccountEvents
-| join kind=leftouter SensitiveRoleGrants on $left.TargetId == $right.GrantedId
+union AccountEvents, PrivFollowOns
+| extend HourOfDay = datetime_part("Hour", TimeGenerated)
+| extend OffHoursEvent = HourOfDay < BusinessStart or HourOfDay >= BusinessEnd or dayofweek(TimeGenerated) in (0d, 6d)
 | join kind=leftouter IdentityContext on $left.TargetId == $right.AccountObjectId
-| extend PrivCreatedEvent = Operation == "Create" and isnotempty(SensitiveRolesGranted)
+| extend PrivCreatedEvent = Operation == "PrivGrant"
 | extend PrivDeletedEvent = Operation == "Delete" and tostring(AssignedRoles) has_any (SensitiveRoles)
-| extend CreatedPrivRole = iff(PrivCreatedEvent, strcat_array(SensitiveRolesGranted, " / "), "")
+| extend CreatedPrivRole = iff(PrivCreatedEvent, RoleName, "")
 | summarize
     StartTime = min(TimeGenerated),
     EndTime = max(TimeGenerated),
     CreatedCount = dcountif(TargetId, Operation == "Create"),
     DeletedCount = dcountif(TargetId, Operation == "Delete"),
     PrivCreatedCount = dcountif(TargetId, PrivCreatedEvent),
+    PrivCreatedTargets = make_set_if(TargetUPN, PrivCreatedEvent, 10),
     PrivDeletedCount = dcountif(TargetId, PrivDeletedEvent),
     CreatedTargets = make_set_if(TargetUPN, Operation == "Create", 15),
     DeletedTargets = make_set_if(TargetUPN, Operation == "Delete", 15),
@@ -176,6 +203,6 @@ AccountEvents
     StartTime, EndTime, RiskScore, RiskIndicators,
     Initiator, Name, UPNSuffix, InitiatorType, PrimaryIp, IpSet,
     CreatedCount, DeletedCount, PrivCreatedCount, PrivDeletedCount,
-    CreatedTargets, DeletedTargets, PrivRolesGranted, PrivAcctsDeleted,
+    CreatedTargets, DeletedTargets, PrivCreatedTargets, PrivRolesGranted, PrivAcctsDeleted,
     InitiatorIsNew, OffHoursCount, IsApprovedProvisioner
 | sort by RiskScore desc, EndTime desc

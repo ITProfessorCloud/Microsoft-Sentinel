@@ -1,40 +1,34 @@
 // =====================================================================
 // Privileged Role Assignment Outside PIM - Composite Risk
 // =====================================================================
-// Description : Scores every successful direct assignment of a privileged Entra ID role made outside PIM. Direct
-//               assignments bypass approval, MFA enforcement and time bound access, so the bypass itself carries a
-//               floor score, and role tier, first time initiator, fresh or disabled target, service principal
-//               target, unreviewed automation and PIM's own out of band alert stack on top. Routine IAM activity
-//               stays below the gate while Tier 0 grants and staging patterns fire on their own.
+// Description : Scores every successful direct assignment of a privileged Entra ID role
+//               made outside PIM. Role tier, a first-time initiator, a fresh or disabled
+//               target, a service principal target and unreviewed automation rank each
+//               event, so routine IAM activity stays silent while Tier 0 grants and
+//               staging patterns fire on their own.
 // Type        : Detection
 //
 // Tables      : AuditLogs, IdentityInfo
-// Connectors  : Microsoft Entra ID (Diagnostic Settings streaming AuditLogs); UEBA (Behavior Analytics) populates
-//               IdentityInfo
-// License     : Microsoft Sentinel. UEBA must be enabled for IdentityInfo; the fresh target, disabled target,
-//               service account and MFA signals degrade to silence without it while every other signal keeps working
+// Connectors  : Microsoft Entra ID (AuditLogs), Microsoft Sentinel UEBA (IdentityInfo)
+// License     : Microsoft Sentinel; UEBA for IdentityInfo (the fresh and disabled target
+//               signals fall silent without it)
 //
-// Tuning      : - Query period must be P14D - the 14d initiator baseline only resolves if the rule looks back that
-//                 far, and 14 days is the platform maximum for a scheduled rule.
-//               - TrustedInitiators: run the query for 14 days without the score gate and summarise by Initiator;
-//                 migrate what you find to the PIM APIs and add only reviewed automation to the list.
-//               - RoleTiers holds current display names only. Renamed roles silently fall out of string lists, so
-//                 review yours against the Entra permissions reference and use the RoleTemplateId output to pin
-//                 identifiers where names drift.
-//               - FireThreshold defaults to 5. Lower it to 4 in tenants where direct assignments are rare, to
-//                 surface established initiators touching non critical tiers.
-//               - FreshAccountDays defaults to 7d; raise it where onboarding routinely pairs new accounts with
-//                 privileged roles.
+// Tuning      : - Set the rule query period to P14D; the 14d initiator baseline only
+//                 resolves if the rule looks back that far
+//               - TrustedInitiators - reviewed IAM automation only; inventory first, and
+//                 prefer moving the workflow to the PIM APIs over excluding it
+//               - RoleTiers - current display names only; renamed roles silently fall out,
+//                 so review against the permissions reference
+//               - FireThreshold - 5 by default; lower to 4 to surface established
+//                 initiators touching sensitive tiers
 //
-// Known FPs   : - IAM teams making routine direct assignments of non critical roles - the floor scores 2 and stays
-//                 silent without stacked evidence.
-//               - Provisioning automation - an established application scores 4 and stays silent; a new application
-//                 fires once for review, then either migrates to PIM or enters TrustedInitiators.
-//               - Break glass drills - a critical role assigned directly fires at 5 on purpose; that page is the
-//                 point of the drill.
+// Known FPs   : - IAM teams making routine direct assignments - floor scores 2, silent
+//               - Provisioning automation - established apps score 4; new apps fire once
+//                 for review, then TrustedInitiators
+//               - Break glass drills - critical roles fire at 5 on purpose
 //
 // Author      : Bartosz Wysocki | https://www.itprofessor.cloud
-// Version     : 1.0 | 2026-07-12
+// Version     : 1.1 | 2026-12-17 | Password Administrator tiered; post and download aligned
 // =====================================================================
 let DetectionWindow = 1h;          // rule runs hourly; only the last run interval is scored
 let BaselineWindow = 14d;          // initiator history depth; equals the rule query period, the platform maximum
@@ -70,6 +64,7 @@ let RoleTiers = datatable(RoleName: string, RoleTier: string) [
     "Hybrid Identity Administrator", "Privileged",
     "Intune Administrator", "Privileged",
     "Helpdesk Administrator", "Privileged",
+    "Password Administrator", "Privileged",
     "Directory Writers", "Privileged",
     "Global Reader", "Privileged",
     "Security Operator", "Privileged",

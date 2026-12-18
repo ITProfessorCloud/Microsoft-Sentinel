@@ -6,20 +6,24 @@
 //               or arriving from a public source, with local-admin and identity context.
 //               Rebuilt on DeviceLogonEvents to remove the Security Event silent-coverage
 //               problem and to use native source classification.
+//               The source host is RemoteDeviceName when Defender fills it in, otherwise
+//               RemoteIP resolved to a device through DeviceNetworkInfo for the day of the logon.
 // Type        : Detection
 //
-// Tables      : DeviceLogonEvents, IdentityInfo
-// Connectors  : Microsoft Defender for Endpoint (DeviceLogonEvents),
+// Tables      : DeviceLogonEvents, DeviceNetworkInfo, IdentityInfo (optional)
+// Connectors  : Microsoft Defender for Endpoint (DeviceLogonEvents, DeviceNetworkInfo),
 //               Microsoft Sentinel UEBA (IdentityInfo)
 // License     : Microsoft Defender for Endpoint P2 + Microsoft Sentinel;
 //               Microsoft Entra ID P2 recommended (UEBA / IdentityInfo enrichment)
+// Rule timing : queryFrequency PT1H, queryPeriod P14D (the baselines read 14 days)
 //
 // Tuning      : - DetectionWindow - align to run frequency AND to DeviceLogonEvents ingestion latency
 //               - BaselineWindow - history depth for the new-edge / new-source-host baselines
 //               - ExcludedHostRegex - AVD / RDS pools, jump hosts, bastions where RDP is normal
 //                 (default \b\B matches nothing; replace the pattern to enable, do NOT set it to "")
 //               - ExcludedAccounts - known admin / monitoring / break-glass accounts that RDP broadly
-//               - SensitiveRoles - directory roles that set the PrivilegedAccount indicator
+//               - SensitiveRoles - Entra roles and synced groups (AssignedRoles, GroupMembership)
+//                 that set the PrivilegedAccount indicator
 //               - Join IdentityInfo on AccountSid instead of name if your IdentityInfo carries the on-prem SID
 //
 // Known FPs   : - Help desk / admin jump hosts that legitimately RDP to many servers - exclude host or account
@@ -28,11 +32,11 @@
 //               - VPN remote workers arriving from a new public egress IP - triaged by identity context, not suppressed
 //
 // Author      : Bartosz Wysocki | https://www.itprofessor.cloud
-// Version     : 2.2 | 2026-06-17
+// Version     : 2.3 | 2026-12-17
 // =====================================================================
 let DetectionWindow = 1h;
 let BaselineWindow = 14d;
-let IdentityLookback = 30d;
+let IdentityLookback = 14d;
 let ExcludedHostRegex = @"\b\B";         // never-matches default (excludes nothing); replace e.g. with "(?i)(AVD|RDS|JUMP|BASTION)"
 let ExcludedAccounts = dynamic([]);      // e.g. ["svc-monitoring", "breakglass"] matched on SAM name
 let SensitiveRoles = dynamic([
@@ -52,11 +56,11 @@ let SensitiveRoles = dynamic([
 // Normalize successful RDP logons from DeviceLogonEvents into one schema
 let RdpLogons = (windowStart:datetime, windowEnd:datetime) {
     DeviceLogonEvents
-    | where Timestamp between (windowStart .. windowEnd)
+    | where TimeGenerated between (windowStart .. windowEnd)
     | where ActionType == "LogonSuccess"
     | where LogonType == "RemoteInteractive"
     | project
-        Timestamp,
+        TimeGenerated,
         DeviceId,
         DeviceName = toupper(DeviceName),
         Account = tolower(strcat(AccountDomain, "\\", AccountName)),
@@ -65,7 +69,7 @@ let RdpLogons = (windowStart:datetime, windowEnd:datetime) {
         AccountSid,
         RemoteIP,
         RemoteIPType,
-        RemoteDeviceName = toupper(RemoteDeviceName),
+        RemoteDeviceName = toupper(tostring(split(RemoteDeviceName, ".")[0])),
         Protocol,
         IsLocalAdmin
     | extend AccountType = case(
@@ -73,31 +77,54 @@ let RdpLogons = (windowStart:datetime, windowEnd:datetime) {
         isempty(AccountSid), "Unknown",
         "User")
 };
+// Address to device name per day, for logons where Defender leaves RemoteDeviceName empty
+let IpToHostByDay = materialize(
+    DeviceNetworkInfo
+    | where TimeGenerated > ago(BaselineWindow)
+    | mv-apply Adapter = parse_json(tostring(IPAddresses)) on (project AdapterIP = tostring(Adapter.IPAddress))
+    | where isnotempty(AdapterIP)
+    | summarize Hosts = make_set(toupper(tostring(split(DeviceName, ".")[0])), 2) by AdapterIP, Day = bin(TimeGenerated, 1d)
+    | where array_length(Hosts) == 1                  // an address two devices claimed that day resolves to nothing
+    | project AdapterIP, Day, ResolvedHost = tostring(Hosts[0])
+);
+let WithSourceHost = (T:(TimeGenerated:datetime, RemoteIP:string, RemoteDeviceName:string)) {
+    T
+    | extend Day = bin(TimeGenerated, 1d)
+    | join kind=leftouter IpToHostByDay on $left.RemoteIP == $right.AdapterIP, Day
+    | extend SourceHost = iff(isnotempty(RemoteDeviceName), RemoteDeviceName, ResolvedHost)
+    | project-away Day, Day1, AdapterIP, ResolvedHost
+};
 // 14-day RDP history, materialized once, used to derive both baselines
-let BaselineRdp = materialize(RdpLogons(ago(BaselineWindow), ago(DetectionWindow)));
+let BaselineRdp = materialize(RdpLogons(ago(BaselineWindow), ago(DetectionWindow)) | invoke WithSourceHost());
 let BaselineEdges = BaselineRdp | distinct Account, DeviceName | extend SeenEdge = true;
 let BaselineSourceHosts = BaselineRdp
-    | where isnotempty(RemoteDeviceName)
-    | distinct Account, RemoteDeviceName
+    | where isnotempty(SourceHost)
+    | distinct Account, SourceHost
     | extend SeenSourceHost = true;
-// Identity context, keyed on the normalized SAM account name (swap to AccountSid if available)
-let IdentityContext = IdentityInfo
+// Identity context, keyed on the normalized SAM account name (swap to AccountSid if available).
+// The fuzzy union keeps the rule running without UEBA.
+let IdentityContext = union isfuzzy=true
+    (datatable(TimeGenerated:datetime, AccountName:string, AccountDisplayName:string, AccountUPN:string,
+               IsAccountEnabled:bool, UserType:string, AssignedRoles:dynamic, GroupMembership:dynamic,
+               RiskLevel:string, RiskState:string)[]),
+    (IdentityInfo | where TimeGenerated > ago(IdentityLookback))
     | where TimeGenerated > ago(IdentityLookback)
     | extend NormalizedAccountName = tolower(trim(" ", AccountName))
     | summarize arg_max(TimeGenerated, AccountDisplayName, AccountUPN, IsAccountEnabled, UserType, AssignedRoles, GroupMembership, RiskLevel, RiskState) by NormalizedAccountName;
 // Recent RDP in the detection window
 let RecentRdp = RdpLogons(ago(DetectionWindow), now())
+    | invoke WithSourceHost()
     | summarize
-        StartTime = min(Timestamp),
-        EndTime = max(Timestamp),
+        StartTime = min(TimeGenerated),
+        EndTime = max(TimeGenerated),
         ConnectionCount = count()
       by Account, AccountName, AccountDomain, AccountSid, AccountType, DeviceId, DeviceName,
-         RemoteIP, RemoteIPType, RemoteDeviceName, Protocol, IsLocalAdmin;
+         RemoteIP, RemoteIPType, RemoteDeviceName, SourceHost, Protocol, IsLocalAdmin;
 RecentRdp
 | join kind=leftouter BaselineEdges on Account, DeviceName
-| join kind=leftouter BaselineSourceHosts on Account, RemoteDeviceName
+| join kind=leftouter BaselineSourceHosts on Account, SourceHost
 | extend IsNewEdge = isnull(SeenEdge)
-| extend IsNewSourceHost = isnotempty(RemoteDeviceName) and isnull(SeenSourceHost)
+| extend IsNewSourceHost = isnotempty(SourceHost) and isnull(SeenSourceHost)
 | extend ExternalSource = RemoteIPType =~ "Public"
 | where IsNewEdge or IsNewSourceHost or ExternalSource
 | extend HostName = toupper(tostring(split(DeviceName, ".")[0]))
@@ -110,7 +137,7 @@ RecentRdp
 | extend Risk_2 = iff(IsNewSourceHost, "NewSourceHost", "")
 | extend Risk_3 = iff(ExternalSource, "ExternalSourceIP", "")
 | extend Risk_4 = iff(IsLocalAdmin == true, "LocalAdminLogon", "")
-| extend Risk_5 = iff(tostring(AssignedRoles) has_any (SensitiveRoles), "PrivilegedAccount", "")
+| extend Risk_5 = iff(tostring(AssignedRoles) has_any (SensitiveRoles) or tostring(GroupMembership) has_any (SensitiveRoles), "PrivilegedAccount", "")
 | extend Risk_6 = iff(IsAccountEnabled == false or UserType =~ "Guest", "DisabledOrGuestAccount", "")
 | extend Risk_7 = iff(AccountType == "Machine", "MachineAccountRDP", "")
 | extend RiskIndicators = trim(@"\s\|\s*$", strcat(
@@ -122,11 +149,15 @@ RecentRdp
     iff(isnotempty(Risk_6), strcat(Risk_6, " | "), ""),
     iff(isnotempty(Risk_7), strcat(Risk_7, " | "), "")
 ))
+| extend AlertSeverity = case(                         // drives the alert severity
+    ExternalSource or isnotempty(Risk_6), "High",
+    isnotempty(Risk_5) and IsLocalAdmin == true, "High",
+    "Medium")
 | project
-    StartTime, EndTime, RiskIndicators,
+    StartTime, EndTime, AlertSeverity, RiskIndicators,
     Account, AccountName, AccountDomain, AccountType, AccountSid, AccountUPN, AccountDisplayName,
     DeviceId, DeviceName, HostName, HostNameDomain,
-    RemoteIP, RemoteIPType, RemoteDeviceName,
+    RemoteIP, RemoteIPType, RemoteDeviceName, SourceHost,
     IsNewEdge, IsNewSourceHost, ExternalSource,
     IsLocalAdmin, Protocol, ConnectionCount,
     IsAccountEnabled, UserType, AssignedRoles, GroupMembership, RiskLevel, RiskState

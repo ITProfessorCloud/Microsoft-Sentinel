@@ -1,5 +1,5 @@
 // =====================================================================
-// RDP Nesting - Defender for Endpoint (DeviceLogonEvents) - v3.0
+// RDP Nesting - Defender for Endpoint (DeviceLogonEvents) - v3.1
 // =====================================================================
 // Description : Detects RDP nesting (lateral movement chains) by linking an inbound
 //               RemoteInteractive logon to a host with an onward RemoteInteractive logon
@@ -8,8 +8,10 @@
 //               device. Defender does not populate RemoteDeviceName on RemoteInteractive
 //               rows, so the source name is never available on the hop itself.
 //               Established paths are suppressed on two keys: the exact path, and the
-//               account reaching the same target through any pivot. The second key is what
-//               survives session host rotation in an RDS or AVD collection.
+//               account reaching the same target from many different source addresses.
+//               The second key is what survives session host rotation in an RDS or AVD
+//               collection, without hiding a new pivot to a target the account normally
+//               reaches from one or two machines.
 // Type        : Detection
 // Platform    : Microsoft Sentinel / Log Analytics (TimeGenerated)
 //
@@ -33,8 +35,8 @@
 //               - BaselineWindow - history depth for suppressing established paths
 //               - IpMapWindow - snapshot depth for resolving a source address to a device
 //               - EstablishedHopThreshold - suppress a path this account has walked >= N times
-//               - EstablishedTargetThreshold - suppress a target this account has reached by
-//                 nesting >= N times through any pivot. Raise this first in an RDS estate.
+//               - EstablishedTargetSources - suppress a target this account has reached over
+//                 RDP from >= N distinct source addresses. Lower this first in an RDS estate.
 //               - ExcludedHostRegex - sanctioned jump hosts, bastions and session host pools.
 //                 Match the pool prefix rather than each member, e.g. "(?i)^(AVD-|SAVD-|.*RDS)"
 //                 (default \b\B matches nothing; replace, do NOT set "")
@@ -47,7 +49,7 @@
 //               - B2B guest contractors raise the guest indicator by design
 //
 // Author      : Bartosz Wysocki | https://www.itprofessor.cloud
-// Version     : 3.0 | 2026-09-09
+// Version     : 3.1 | 2026-12-17
 // =====================================================================
 let DetectionWindow = 1h;                 // the onward hop must land within this window
 let HopWindow = 60m;                      // max gap between the inbound hop and the onward hop
@@ -55,7 +57,7 @@ let BaselineWindow = 14d;                 // history for suppressing established
 let IdentityLookback = 14d;
 let IpMapWindow = 12h;                    // snapshot depth for resolving an address to a device
 let EstablishedHopThreshold = 5;          // exact path walked >= N times is routine
-let EstablishedTargetThreshold = 5;       // target reached by nesting >= N times is routine
+let EstablishedTargetSources = 5;         // target reached from >= N distinct sources is routine
 let ExcludedHostRegex = @"\b\B";          // never-matches default; e.g. "(?i)^(AVD-|SAVD-|.*RDS)"
 let ExcludedAccounts = dynamic([]);       // e.g. ["svc-monitoring", "breakglass"] on SAM name
 let RdpLogonTypes = dynamic(["RemoteInteractive", "CachedRemoteInteractive"]);
@@ -169,27 +171,23 @@ let BaselinePaths = materialize(
              TargetCHost = toupper(tostring(split(DeviceName, ".")[0]))
     | summarize PivotHopCount = count() by Account, PivotIP = RemoteIP, TargetCHost
 );
-let EstablishedTargets = BaselinePaths | summarize TargetHopCount = sum(PivotHopCount) by Account, TargetCHost;
-// Identity context, keyed on the normalised SAM account name. column_ifexists guards every
-// optional column: IdentityInfo varies by UEBA version and a missing column fails the rule
-// at bind time rather than at runtime.
+let EstablishedTargets = BaselinePaths
+    | summarize TargetHopCount = sum(PivotHopCount), TargetSourceCount = dcount(PivotIP) by Account, TargetCHost;
+// Identity context on the normalised SAM name. The fuzzy union keeps the rule running
+// without UEBA: the empty datatable supplies the columns when IdentityInfo is absent.
 let IdentityContext = materialize(
-    IdentityInfo
+    union isfuzzy=true
+    (datatable(TimeGenerated:datetime, AccountName:string, AccountUPN:string, IsAccountEnabled:bool,
+               UserType:string, AssignedRoles:dynamic, GroupMembership:dynamic, RiskLevel:string)[]),
+    (IdentityInfo | where TimeGenerated > ago(IdentityLookback))
     | where TimeGenerated > ago(IdentityLookback)
-    | extend NormalizedAccountName = tolower(trim(" ", tostring(column_ifexists("AccountName", ""))))
+    | extend NormalizedAccountName = tolower(trim(" ", AccountName))
     | where isnotempty(NormalizedAccountName)
-    | extend
-        IdDisplayName = tostring(column_ifexists("AccountDisplayName", "")),
-        IdUPN = tostring(column_ifexists("AccountUPN", "")),
-        IdEnabled = tobool(column_ifexists("IsAccountEnabled", true)),
-        IdUserType = tostring(column_ifexists("UserType", "")),
-        IdRoles = tostring(column_ifexists("AssignedRoles", "")),
-        IdGroups = tostring(column_ifexists("GroupMembership", "")),
-        IdRiskLevel = tostring(column_ifexists("RiskLevel", "")),
-        IdRiskState = tostring(column_ifexists("RiskState", ""))
-    | summarize arg_max(TimeGenerated, IdDisplayName, IdUPN, IdEnabled, IdUserType,
-                        IdRoles, IdGroups, IdRiskLevel, IdRiskState)
-        by NormalizedAccountName
+    | summarize arg_max(TimeGenerated, AccountUPN, IsAccountEnabled, UserType, AssignedRoles,
+                        GroupMembership, RiskLevel) by NormalizedAccountName
+    | project NormalizedAccountName, IdUPN = AccountUPN, IdEnabled = IsAccountEnabled,
+              IdUserType = UserType, IdRoles = tostring(AssignedRoles),
+              IdGroups = tostring(GroupMembership), IdRiskLevel = RiskLevel
 );
 OnwardHops
 | join kind=inner InboundHops on Account, $left.PivotHost == $right.PivotTargetHost
@@ -206,11 +204,12 @@ OnwardHops
 | lookup kind=leftouter BaselinePaths on Account, PivotIP, TargetCHost
 | lookup kind=leftouter EstablishedTargets on Account, TargetCHost
 | extend PivotHopCount = coalesce(PivotHopCount, tolong(0)),
-         TargetHopCount = coalesce(TargetHopCount, tolong(0))
+         TargetHopCount = coalesce(TargetHopCount, tolong(0)),
+         TargetSourceCount = coalesce(TargetSourceCount, tolong(0))
 | where PivotHopCount < EstablishedHopThreshold
-| where TargetHopCount < EstablishedTargetThreshold
+| where TargetSourceCount < EstablishedTargetSources
 | where not(PivotHost matches regex ExcludedHostRegex) and not(TargetCHost matches regex ExcludedHostRegex)
-| where array_length(ExcludedAccounts) == 0 or AccountName !in~ (ExcludedAccounts)
+| where AccountName !in~ (ExcludedAccounts)
 // Name the origin where possible. Enrichment, never a filter: an origin that cannot be named
 // is the more interesting case, not the one to drop. A logon with no address recorded at all
 // is normal for AVD and gateway reverse connect, so it is classified rather than scored.
@@ -223,11 +222,6 @@ OnwardHops
     isnotempty(OriginResolvedHost), OriginResolvedSource,
     "Unresolved")
 | extend OriginHost = iff(OriginSource in ("NetworkInfo", "LogonWorkstation"), OriginResolvedHost, "")
-| extend PivotConfidence = case(
-    PivotSource == "NetworkInfo" and PivotIpClaimants == 1, "High",
-    PivotSource == "NetworkInfo", "Medium",
-    PivotSource == "LogonWorkstation", "Medium",
-    "Low")
 | extend ChainPath = strcat(
     case(isnotempty(OriginHost), OriginHost,
          OriginSource == "NoSourceRecorded", "(no source)",
@@ -243,6 +237,7 @@ OnwardHops
 | extend W_UnknownOrig  = iff(OriginSource == "Unresolved", 10, 0)
 | extend RiskScore = W_NewEdge + W_ExternalOrig + W_LocalAdmin + W_Privileged
                    + W_AccountState + W_MachineAcct + W_UnknownOrig
+| extend AlertSeverity = iff(RiskScore >= 60, "High", "Medium")   // drives the alert severity
 | extend RiskIndicators = strcat_array(set_difference(pack_array(
     iff(W_NewEdge > 0, "NewNestedEdge", ""),
     iff(W_ExternalOrig > 0, "ExternalOrigin", ""),
@@ -253,13 +248,10 @@ OnwardHops
     iff(W_UnknownOrig > 0, "UnresolvedOrigin", "")
     ), dynamic([""])), " | ")
 | project
-    OnwardFirstSeen, OnwardLastSeen, RiskScore, RiskIndicators, ChainPath,
-    Account, AccountName, AccountDomain, AccountType, AccountSid,
-    AccountUPN = IdUPN, AccountDisplayName = IdDisplayName,
+    OnwardFirstSeen, OnwardLastSeen, AlertSeverity, RiskScore, RiskIndicators, ChainPath,
+    Account, AccountName, AccountDomain, AccountType, AccountUPN = IdUPN,
     OriginHost, OriginIP, OriginIPType, OriginSource, InboundTime,
-    PivotHost, PivotIP, PivotIPType, PivotSource, PivotConfidence, PivotDeviceId,
-    TargetC, TargetCHost, TargetCDeviceId, OnwardIsLocalAdmin,
-    ChainCount, PivotHopCount, TargetHopCount,
-    IsAccountEnabled = IdEnabled, UserType = IdUserType, AssignedRoles = IdRoles,
-    GroupMembership = IdGroups, RiskLevel = IdRiskLevel, RiskState = IdRiskState
+    PivotHost, PivotIP, PivotSource, PivotIpClaimants, TargetC, TargetCHost, OnwardIsLocalAdmin,
+    ChainCount, PivotHopCount, TargetHopCount, TargetSourceCount,
+    AssignedRoles = IdRoles, GroupMembership = IdGroups, RiskLevel = IdRiskLevel
 | sort by RiskScore desc, OnwardLastSeen desc

@@ -30,7 +30,7 @@
 //               - Contractors on consumer mail - amplifier only; zero the FreeMail weight if routine
 //
 // Author      : Bartosz Wysocki | https://www.itprofessor.cloud
-// Version     : 1.0 | 2026-07-02
+// Version     : 1.1 | 2026-12-17 | guest domains parsed again (case-insensitive #EXT#); IdentityInfo baseline excludes new accounts
 // =====================================================================
 let DetectionWindow = 1h;
 let BaselineLookback = 14d;       // prior creation history for the domain baseline
@@ -55,14 +55,27 @@ let FreeMailDomains = dynamic([
 ]);
 // Home domain of a UPN. Invited guests carry the mangled form (the address's @ becomes the final
 // underscore before #EXT#), so take the last segment; plain addresses split on @. Handles both shapes.
+// Case-insensitive: callers lowercase the UPN first, which turns #EXT# into #ext#.
 let HomeDomain = (u:string) {
-    tolower(iff(u contains "#EXT#", extract(@"_([^_]+)#EXT#", 1, u), tostring(split(u, "@")[1])))
+    tolower(iff(u contains "#EXT#", extract(@"(?i)_([^_]+)#EXT#", 1, u), tostring(split(u, "@")[1])))
 };
+// Accounts created in the detection window. UEBA writes a new account to IdentityInfo within
+// seconds of creation, so these are removed from both directory lookups below
+let WindowCreatedIds = AuditLogs
+    | where TimeGenerated > ago(DetectionWindow)
+    | where OperationName =~ "Add user"
+    | mv-apply tr = TargetResources on (
+        where tostring(tr.type) =~ "User"
+        | project WId = tolower(tostring(tr.id))
+      )
+    | distinct WId;
 // Every domain the tenant already knows: the standing directory (UPN and mail) plus accounts
 // created earlier in the lookback, excluding the current window so creations cannot self-baseline
 let KnownDomains = union
     (IdentityInfo
         | where TimeGenerated > ago(IdentityLookback)
+        | where tolower(tostring(AccountObjectId)) !in (WindowCreatedIds)
+        | where isnull(AccountCreationTime) or AccountCreationTime < ago(DetectionWindow)
         | extend Ds = pack_array(HomeDomain(AccountUPN), tolower(tostring(split(MailAddress, "@")[1])))
         | mv-expand D = Ds to typeof(string)),
     (AuditLogs
@@ -80,6 +93,7 @@ let KnownDomains = union
 let TenantLabels = toscalar(
     IdentityInfo
     | where TimeGenerated > ago(IdentityLookback)
+    | where tolower(tostring(AccountObjectId)) !in (WindowCreatedIds)
     | where UserType =~ "Member"
     | where AccountUPN !contains "#EXT#"
     | extend D = tolower(tostring(split(AccountUPN, "@")[1]))

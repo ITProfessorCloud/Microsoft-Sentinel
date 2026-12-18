@@ -14,21 +14,22 @@
 //               P2 recommended (sign-in risk, UEBA / IdentityInfo)
 //
 // Tuning      : - DetectionWindow - align to run frequency and sign-in ingestion latency
-//               - DisableLookback - set to your AuditLogs retention so older disables still resolve
+//               - DisableLookback / IdentityLookback - 14d at most: a scheduled rule can't read past its 14-day query period
 //               - StaleDisableDays - days after disabling beyond which attempts are not token refresh
 //               - AppThreshold / VolumeThreshold - thresholds for the MultiAppEnumeration / HighVolume indicators
 //               - SensitiveRoles - roles that set the PrivilegedFormerAccount indicator
 //               - In very noisy tenants, require InteractiveCount >= 2 rather than > 0
+//               - AlertSeverity - High for risky sign-ins, former privileged accounts and interactive use of a stale account
 //
 // Known FPs   : - Freshly disabled accounts whose own M365 sessions refresh tokens - non-interactive, recent, suppressed
 //               - A former user trying to sign in once after offboarding - low priority, no stale/risk indicators
 //               - Disable performed via a generic user-update operation - widen the AuditLogs match
 //
 // Author      : Bartosz Wysocki | https://www.itprofessor.cloud
-// Version     : 1.0 | 2026-06-17
+// Version     : 1.1 | 2026-12-18
 // =====================================================================
 let DetectionWindow = 1h;
-let DisableLookback = 14d;       // how far back to find the account-disable event; match your AuditLogs retention
+let DisableLookback = 14d;       // how far back to find the account-disable event; capped by the 14-day query period
 let IdentityLookback = 14d;
 let StaleDisableDays = 7;        // attempts this many days after disabling are not explained by token refresh
 let AppThreshold = 3;            // distinct apps for the MultiAppEnumeration indicator (original default)
@@ -108,6 +109,7 @@ Attempts
 | extend Risk_5 = iff(tostring(AssignedRoles) has_any (SensitiveRoles), "PrivilegedFormerAccount", "")
 | extend Risk_6 = iff(AttemptCount >= VolumeThreshold, "HighVolume", "")
 | extend Risk_7 = iff(UserType =~ "Guest", "GuestAccount", "")
+| extend AlertSeverity = iff(HighRisk or isnotempty(Risk_5) or (InteractiveCount > 0 and IsConfirmedStale), "High", "Medium")
 | extend RiskIndicators = trim(@"\s\|\s*$", strcat(
     iff(isnotempty(Risk_1), strcat(Risk_1, " | "), ""),
     iff(isnotempty(Risk_2), strcat(Risk_2, " | "), ""),
@@ -118,7 +120,7 @@ Attempts
     iff(isnotempty(Risk_7), strcat(Risk_7, " | "), "")
 ))
 | project
-    StartTime, EndTime, RiskIndicators,
+    StartTime, EndTime, AlertSeverity, RiskIndicators,
     UserPrincipalName, Name, UPNSuffix, IPAddress, Country, City,
     AttemptCount, InteractiveCount, AppCount, AppSet, ClientApps, RiskLevels, SourceTables,
     DisabledTime, DaysSinceDisabled, IsConfirmedStale,

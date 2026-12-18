@@ -1,51 +1,51 @@
 // =====================================================================
 // External Guest Added And Removed From Teams With Evidence Of Access
 // =====================================================================
-// Description : Detects an external guest added to a Microsoft Teams team and removed from that same team within two
-//               hours, then scores the pair on what the guest actually did while inside. The add and remove pair is
-//               only the trigger; the alert is gated on evidence of access, and an established supplier relationship
-//               subtracts from the score.
+// Description : Detects an external guest added to a Microsoft Teams team and removed from
+//               that same team within two hours, then scores the pair on what the guest did
+//               while inside: SharePoint or OneDrive downloads, file opens, interactive sign
+//               ins, invitation recency, multi team churn, and repeat behaviour and risk on
+//               the adding account. The benign correction (wrong contact added and removed
+//               within minutes, no sign in, no file activity) scores zero and is suppressed
+//               by the score gate, and an established supplier relationship subtracts 20.
 // Type        : Detection
 //
 // Tables      : OfficeActivity, SigninLogs, AuditLogs, IdentityInfo
-// Connectors  : Microsoft 365 (Teams plus SharePoint and OneDrive workloads), Microsoft Entra ID (SigninLogs,
-//               AuditLogs), UEBA for IdentityInfo
-// License     : Microsoft 365 E3 with unified audit logging. Entra ID P2 adds the actor risk signal; without P2
-//               RiskLevelDuringSignIn is hidden and that signal stays silent. SCORING (additive, fires at 45): Guest
-//               downloaded, synced or copied content while inside = 65 (clears the gate through full exculpation)
-//               Guest opened content but took no copy = 20 Guest signed in interactively inside the membership
-//               window = 15 Invitation or redemption observed within 14 days = 20 Same guest added and removed
-//               across more than one team = 20 Adding account ran the same pattern on 2 or more other guests in 7
-//               days = 25 Adding account had a medium or high risk sign in in 14 days = 25 Established supplier: 3
-//               or more guests already carry the home domain = MINUS 20
+// Connectors  : Microsoft 365 (Teams plus SharePoint and OneDrive workloads),
+//               Microsoft Entra ID (SigninLogs and AuditLogs), UEBA for IdentityInfo
+// License     : Microsoft 365 E3 with unified audit logging; Entra ID P2 adds the actor risk
+//               signal via RiskLevelDuringSignIn, which is hidden without it
 //
-// Tuning      : - Query period must be P14D. The 14d onboarding, partner domain and actor risk lookups return
-//                 nothing if the rule does not look back that far. The query period is not the detection window.
-//               - Frequency must be PT1H and DetectionWindow must match it. The seed is bounded on ingestion_time()
-//                 within the run interval and on event time across DetectionWindow + IngestionLag + MaxResidency, so a
-//                 removal fires exactly once whether it arrives on time or hours late.
-//               - IngestionLag (4h): set to the real OfficeActivity delay in your tenant. It widens what the seed
-//                 can see, never what may fire.
-//               - GovernanceAccounts: add lower case UPNs of guest lifecycle service accounts before enabling.
-//               - MaxResidency (2h): longest add to remove gap that still counts.
-//               - PartnerFloor (3): guests sharing a home domain before the supplier relationship counts as
-//                 established.
-//               - AdderLookback (7d): repeat pattern scan, the most expensive lookup in the query.
-//               - TeamGuid falls back to TeamName where the tenant does not populate it.
+// Tuning      : - Set the rule query period to P14D; the 14d onboarding, partner domain and
+//                 actor risk lookups only resolve if the rule itself looks back that far
+//               - Set the rule frequency to PT1H; DetectionWindow must equal it. The seed is
+//                 bounded on ingestion_time() so a late removal still fires exactly once
+//               - IngestionLag - real OfficeActivity delay, widens sight not firing
+//               - GovernanceAccounts - guest lifecycle service accounts, fill before enabling
+//               - MaxResidency - longest add to remove gap that still counts, default 2h
+//               - PartnerFloor - guests sharing a home domain before the supplier
+//                 relationship counts as established, default 3
+//               - AdderLookback - repeat pattern scan, default 7d, most expensive lookup
+//               - TeamGuid falls back to TeamName if the tenant does not populate it
 //
-// Known FPs   : - Wrong contact chosen in the member picker and removed within minutes. No sign in, no file
-//                 activity, scores 0 or below, suppressed by the gate rather than an exclusion list.
-//               - Access review or entitlement management expiry batches. Add the service account to
-//                 GovernanceAccounts.
-//               - External board member or auditor added for a meeting and removed afterwards. Reading without
-//                 downloading scores 35 and the established supplier weight takes it to 15.
-//               - IT staff testing guest access in a sandbox team. Repeats score 25 alone, below the gate.
-//               - Non-interactive token refresh is excluded by design; it continues after removal and proves
-//                 nothing.
+// Known FPs   : - Wrong contact picked in the member picker and removed immediately - no sign
+//                 in and no file activity, scores 0 or below, suppressed by the gate
+//               - Access review and entitlement expiry batches - add the service account to
+//                 GovernanceAccounts
+//               - External board member or auditor reading a pack and leaving - scores 35,
+//                 taken to 15 by the established supplier weight
+//               - IT staff testing guest access - repeats score 25 alone, below the gate
+//               - Non-interactive token refresh - excluded by design, it continues after
+//                 removal and proves nothing
 //
 // Author      : Bartosz Wysocki | https://www.itprofessor.cloud
-// Version     : 1.0 | 2026-08-12
+// Version     : 1.1 | 2026-12-17 (home UPN helper case-safe; guest sign-ins matched on home UPN;
+//               the scored guest no longer counts towards its own partner domain)
 // =====================================================================
+// ---------------------------------------------------------------------
+// Tuning
+// ---------------------------------------------------------------------
+// Which events may fire: must equal the rule's run frequency
 let DetectionWindow  = 1h;
 // Real ingestion delay of the seed table; widens sight, not firing
 let IngestionLag     = 4h;
@@ -80,17 +80,19 @@ let ReadOps = dynamic(["FileAccessed", "FileAccessedExtended", "FilePreviewed", 
 // ---------------------------------------------------------------------
 // chris_northwind.com#EXT#@contoso.onmicrosoft.com becomes chris@northwind.com.
 // contains, never has: #EXT# is not a term, so has "#EXT#" is false on every value.
+// split() is case-sensitive, so lower-case first: the callers pass lower-cased UPNs.
 let ToHomeUPN = (upn: string) {
-    let stub = tostring(split(upn, "#EXT#", 0)[0]);
+    let u = tolower(upn);
+    let stub = tostring(split(u, "#ext#", 0)[0]);
     let domain = extract(@"_([^_]+)$", 1, stub);
-    tolower(iff(upn contains "#EXT#" and isnotempty(domain),
-                strcat(substring(stub, 0, strlen(stub) - strlen(domain) - 1), "@", domain),
-                upn))
+    iff(u contains "#ext#" and isnotempty(domain),
+        strcat(substring(stub, 0, strlen(stub) - strlen(domain) - 1), "@", domain),
+        u)
 };
 // One row per external member per Teams membership event.
 let ExternalMemberOps = (op: string, eventWindow: timespan) {
     OfficeActivity
-    | extend IngestedAt = ingestion_time()
+    | extend IngestedAt = coalesce(ingestion_time(), TimeGenerated)   // coalesce keeps the query testable on synthetic tables
     | where TimeGenerated >= ago(eventWindow)
     | where OfficeWorkload == "MicrosoftTeams"
     | where Operation == op
@@ -154,20 +156,22 @@ let GuestFileOps =
         by GuestUPN;
 // Interactive guest sign ins inside the membership window. Non-interactive token
 // refresh is deliberately out of scope: it continues after removal and proves nothing.
+// B2B guests sign in under their home UPN (chris@northwind.com), not the #EXT# form,
+// so both sides are normalised to the home UPN before matching.
 let GuestSignIns =
     SigninLogs
     | where TimeGenerated >= ago(SeedEventWindow)
-    | where ResultType == 0
-    | extend GuestUPN = tolower(UserPrincipalName)
-    | where GuestUPN in ((GuestSet | project GuestUPN))
-    | project TimeGenerated, GuestUPN, IPAddress, AuthenticationRequirement,
+    | where ResultType == "0"
+    | extend GuestHomeUPN = ToHomeUPN(UserPrincipalName)
+    | where GuestHomeUPN in ((GuestSet | project GuestHomeUPN))
+    | project TimeGenerated, GuestHomeUPN, IPAddress, AuthenticationRequirement,
               GeoCity = tostring(LocationDetails.city),
               GeoCountry = tostring(LocationDetails.countryOrRegion)
-    | join kind=inner (GuestSet | project GuestUPN, FirstAdded, LastRemoved) on GuestUPN
+    | join kind=inner (GuestSet | project GuestHomeUPN, FirstAdded, LastRemoved) on GuestHomeUPN
     | where TimeGenerated between (FirstAdded .. LastRemoved)
     | summarize SignInCount = count(),
-                arg_max(TimeGenerated, IPAddress, AuthenticationRequirement, GeoCity, GeoCountry) by GuestUPN
-    | project GuestUPN, SignInCount, GuestSignInIP = IPAddress,
+                arg_max(TimeGenerated, IPAddress, AuthenticationRequirement, GeoCity, GeoCountry) by GuestHomeUPN
+    | project GuestHomeUPN, SignInCount, GuestSignInIP = IPAddress,
               GuestSignInGeo = strcat(GeoCity, ", ", GeoCountry),
               GuestMFA = iff(AuthenticationRequirement =~ "multiFactorAuthentication", "Yes", "No");
 // Invitation or redemption observed in the window. Both sides normalise to the home
@@ -191,7 +195,7 @@ let PartnerDomains =
     | summarize by AccountUPN = tolower(AccountUPN)
     | extend GuestHomeDomain = tostring(split(ToHomeUPN(AccountUPN), "@", 1)[0])
     | where GuestHomeDomain in ((GuestSet | project GuestHomeDomain))
-    | summarize PartnerGuests = dcount(AccountUPN) by GuestHomeDomain;
+    | summarize PartnerSet = make_set(AccountUPN, 1000) by GuestHomeDomain;
 // Repeat pattern by the adding account. The window stops short of the detection
 // window so the event being scored cannot baseline itself.
 let AdderHistory =
@@ -235,7 +239,7 @@ let ActorRisk =
 // ---------------------------------------------------------------------
 GuestSet
 | join kind=leftouter (GuestFileOps) on GuestUPN
-| join kind=leftouter (GuestSignIns) on GuestUPN
+| join kind=leftouter (GuestSignIns) on GuestHomeUPN
 | join kind=leftouter (GuestOnboarding) on GuestHomeUPN
 | join kind=leftouter (PartnerDomains) on GuestHomeDomain
 | join kind=leftouter (AdderHistory) on AddedBy
@@ -243,7 +247,9 @@ GuestSet
 | join kind=leftouter (ActorRisk) on AddedBy
 | extend Downloads = coalesce(Downloads, 0), Reads = coalesce(Reads, 0),
          SitesTouched = coalesce(SitesTouched, 0), SignInCount = coalesce(SignInCount, 0),
-         PriorPairs = coalesce(PriorPairs, 0), PartnerGuests = coalesce(PartnerGuests, 0),
+         PriorPairs = coalesce(PriorPairs, 0),
+         // other guests on the domain: the guest being scored does not vouch for itself
+         PartnerGuests = coalesce(array_length(set_difference(PartnerSet, pack_array(GuestUPN))), 0),
          GuestSeenDays = iff(isnotnull(GuestSeenFrom), toint(datetime_diff("day", now(), GuestSeenFrom)), int(null))
 | extend
     Risk_1 = iff(Downloads > 0, strcat("Guest downloaded or synced ", Downloads, " items across ", SitesTouched, " sites while inside the team"), ""),
